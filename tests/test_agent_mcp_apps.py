@@ -199,7 +199,8 @@ def test_missing_breakdown_has_no_zero_and_implicit_window_uses_classified_week(
     assert structured["intent"]["turnCount"] == 25
     for call in session.calls[2:]:
         assert call["params"]["start_at"] == structured["window"]["startAt"]
-        assert "worker" in call["params"]["filters"]
+        if "type" not in call["params"]:
+            assert "worker" in call["params"]["filters"]
 
 
 def test_render_agent_lens_insights_rejects_invalid_arguments_and_propagates_forbidden():

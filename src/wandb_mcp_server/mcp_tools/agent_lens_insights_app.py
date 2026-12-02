@@ -620,7 +620,7 @@ async def render_agent_lens_insights(
             entity_name=entity,
             project_name=project,
             track_params={**track_base, "signature_type": "failure"},
-            params={**breakdown_params, "type": "failure"},
+            params={**window_params, "type": "failure"},
         ),
         _fetch_section(
             CLUSTERS_PATH,
@@ -629,7 +629,7 @@ async def render_agent_lens_insights(
             entity_name=entity,
             project_name=project,
             track_params={**track_base, "signature_type": "intent"},
-            params={**breakdown_params, "type": "intent"},
+            params={**window_params, "type": "intent"},
         ),
     ]
     if cleaned_trace_ids:
@@ -650,6 +650,23 @@ async def render_agent_lens_insights(
     else:
         results = list(await asyncio.gather(coverage_call, *tasks))
     coverage_res, clustering_res, failure_bd_res, intent_bd_res, failure_cl_res, intent_cl_res = results[:6]
+    # The clusters endpoint supplies project-level labels. Only filtered
+    # breakdowns carry counts and shares for the selected agent.
+    for index in (2, 3):
+        response = results[index]
+        if isinstance(response, ToolErrorJSON):
+            continue
+        data = response.get("data") if isinstance(response, dict) else None
+        if (
+            not isinstance(data, dict)
+            or type(data.get("turn_count")) is not int
+            or data["turn_count"] < 0
+            or not isinstance(data.get("categories"), list)
+        ):
+            results[index] = tool_error_json(
+                structured_error("agent_lens_invalid_response", "Breakdown data unavailable.")
+            )
+    failure_bd_res, intent_bd_res = results[2:4]
     attributions_res = results[6] if len(results) > 6 else None
 
     fatal_codes = {"agent_lens_not_configured", "auth_required", "agent_lens_forbidden"}
