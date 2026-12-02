@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from wandb_mcp_server.config import MCP_REQUEST_SUCCESS_SAMPLE_RATE
 from wandb_mcp_server.utils import get_rich_logger
@@ -646,6 +647,8 @@ def _prepare_event(event: Dict[str, Any]) -> Dict[str, Any]:
         "actor_type",
         "tool_name",
         "mcp_tool_name",
+        "tool_call_event_id",
+        "registered_tool",
         "success",
         "error",
         "error_diagnostics",
@@ -1217,15 +1220,18 @@ class AnalyticsTracker:
         duration_ms: Optional[float] = None,
         mcp_tool_name: Optional[str] = None,
         error_diagnostics: Optional[Dict[str, Any]] = None,
+        registered_tool: bool | None = None,
     ) -> None:
         """Record an MCP tool invocation."""
         if not self.enabled:
             return
         try:
             level = _resolve_privacy_level()
-            public_tool_name = mcp_tool_name or tool_name
+            public_tool_name = "unregistered" if registered_tool is False else mcp_tool_name or tool_name
             event = {
                 **self._base_event("tool_call"),
+                "tool_call_event_id": str(uuid4()),
+                "registered_tool": registered_tool,
                 "session_id": session_id,
                 "tool_name": public_tool_name,
                 "mcp_tool_name": public_tool_name,
