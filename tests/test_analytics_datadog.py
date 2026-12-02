@@ -840,3 +840,25 @@ class TestE2ETrackerToDatadog:
             assert entry["status"] == "error"
             assert entry["attributes"]["http"]["status_code"] == 500
             assert entry["attributes"]["usr"]["id"] == "carol"
+
+
+@pytest.mark.parametrize("version", [None, "", "latest", "0", "1"])
+def test_cloud_run_resolves_only_a_configured_pinned_secret(monkeypatch, version):
+    from unittest.mock import Mock
+    from wandb_mcp_server import analytics_datadog, secrets_resolver
+
+    monkeypatch.setenv("K_SERVICE", "fixture")
+    monkeypatch.delenv("DD_API_KEY", raising=False)
+    monkeypatch.setenv("MCP_DATADOG_SECRET_ID", "fixture-key")
+    monkeypatch.delenv("MCP_DATADOG_SECRET_VERSION", raising=False)
+    if version is not None:
+        monkeypatch.setenv("MCP_DATADOG_SECRET_VERSION", version)
+    resolver = Mock()
+    resolver.fetch_secret.return_value = b"fixture"
+    monkeypatch.setattr(secrets_resolver, "get_secrets_resolver_from_env", lambda: resolver)
+    if version == "1":
+        assert analytics_datadog._resolve_dd_api_key() == "fixture"
+        resolver.fetch_secret.assert_called_once_with("fixture-key", version="1")
+    else:
+        assert analytics_datadog._resolve_dd_api_key() == ""
+        resolver.fetch_secret.assert_not_called()

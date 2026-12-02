@@ -153,6 +153,11 @@ async def test_history_validation_returns_actionable_errors_without_private_valu
     )
     content = result[0] if isinstance(result, tuple) else getattr(result, "content", result)
     payload = json.loads(content[0].text)
+    changes = payload.pop("retry_overrides")
+    assert CANARY not in json.dumps(changes)
+    assert changes["samples"] >= 1
+    if field == "keys":
+        assert changes["keys"] == ["_step"]
     assert payload == {"error": "invalid_input", "message": message, "field": field, "retryable": False}
     backend.assert_not_called()
     event = tracker.track_tool_call.call_args.kwargs
