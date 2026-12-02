@@ -203,6 +203,29 @@ def test_missing_breakdown_has_no_zero_and_implicit_window_uses_classified_week(
             assert "worker" in call["params"]["filters"]
 
 
+@pytest.mark.parametrize("latest_week,expected", [(None, None), ("2026-11-02", 0)])
+def test_unclassified_project_and_measured_zero_are_distinct(latest_week, expected):
+    breakdown = {"turn_count": 0, "categories": []}
+    responses = [_ok({"latest_week": latest_week}), _ok([]), _ok(breakdown), _ok(breakdown), _ok([]), _ok([])]
+    with _mocked(responses):
+        result = asyncio.run(agent_lens_insights_app.render_agent_lens_insights(ENTITY, PROJECT))
+    structured = result.structuredContent
+    text = json.loads(result.content[0].text)
+    assert structured["availability"]["failure"] is (latest_week is not None)
+    assert structured["failure"]["failingTurnCount"] == text["failure"]["failing_turn_count"] == expected
+
+
+def test_malformed_optional_evidence_is_unavailable_in_app_and_text():
+    breakdown = {"turn_count": 3, "categories": []}
+    responses = [_ok({"latest_week": "2026-11-02"}), _ok([]), _ok(breakdown), _ok(breakdown), _ok({}), _ok([]), _ok({})]
+    with _mocked(responses):
+        result = asyncio.run(agent_lens_insights_app.render_agent_lens_insights(ENTITY, PROJECT, trace_ids=["chosen"]))
+    for payload in (result.structuredContent, json.loads(result.content[0].text)):
+        assert payload["availability"]["failure"] is True
+        assert payload["availability"]["failureClusters"] is False
+        assert payload["availability"]["failureAttributions"] is False
+
+
 def test_render_agent_lens_insights_rejects_invalid_arguments_and_propagates_forbidden():
     with _mocked(_ok({})) as session:
         bad_days = asyncio.run(agent_lens_insights_app.render_agent_lens_insights(ENTITY, PROJECT, window_days=5))

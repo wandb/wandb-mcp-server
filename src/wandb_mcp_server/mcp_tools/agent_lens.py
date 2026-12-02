@@ -1718,9 +1718,9 @@ GET_CATEGORY_BREAKDOWNS_TOOL_DESCRIPTION = """Summarize Agent Lens intent and fa
 
 <when_to_use>
 Primary aggregate view for user intents, failure modes, and severities via
-`/api/insights/{type}/breakdowns`. Omit `start_at`/`end_at` to auto-resolve a
-`window_days` (default 7d) window anchored to `latest_week` with `coverage`,
-`clustering_status`, and `empty_diagnostics`. Pass `top_n_clusters` (1-100) for
+`/api/insights/{type}/breakdowns`. Omit dates and `window_days` to use the latest
+classified week. An explicit `window_days` selects the trailing interval. Responses
+can include `coverage`, `clustering_status`, and `empty_diagnostics`. Pass `top_n_clusters` (1-100) for
 ranked clusters, `include_volume=True` for bucketed trends, or `filters`.
 Drill down with `list_agent_lens_category_example_turns_tool`.
 </when_to_use>
@@ -1745,7 +1745,8 @@ Returns `{"data": [Cluster], "volume"?: {"time_bucket_seconds", "buckets"}}`.
 LIST_CATEGORY_EXAMPLE_TURNS_TOOL_DESCRIPTION = f"""Page or stratified-sample example turns for an Agent Lens category (`start_at`..`end_at` <= 30d).
 
 <when_to_use>
-Ground categories/clusters in real `conversation_id` and `trace_id` handles. For
+Ground categories/clusters in real `conversation_id` and `trace_id` handles. Pass
+the breakdown's exact UTC dates and filters to inspect the same population. For
 balanced sampling across clusters, pass `topic_ids` (1-{MAX_TOPIC_IDS}) AND
 `per_topic_limit` (1-{MAX_PER_TOPIC_LIMIT}, omit `cursor`) to fetch up to N
 turns per cluster concurrently (`by_topic`). Read full turns via

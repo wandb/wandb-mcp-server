@@ -67,7 +67,7 @@ INTENT_CATEGORY_LABELS: Dict[str, str] = {
 
 RENDER_AGENT_LENS_INSIGHTS_TOOL_DESCRIPTION = """Render project-wide Agent Lens failure & intent insights as an interactive MCP App (`ui://wandb/agent-lens-insights.html`) plus compact summary JSON.
 
-Gathers coverage weeks, clustering status, failure & intent category/cluster breakdowns, and optional failure attributions in one parallel call (`window_days`: 1, 7, 14, or 30, or explicit RFC 3339 `start_at`/`end_at` <= 30 days; optional `agent_name` filter). Interactive hosts support window switching, nested cluster & example-turn drilldown, conversation inspection, and coding-agent markdown brief sync."""
+Omit dates to use the latest classified week. Pass `window_days` (1, 7, 14, or 30) for a trailing interval, or explicit RFC 3339 `start_at` and `end_at` up to 30 days apart. An optional `agent_name` filters counts and examples. Returns per-section availability, failure and intent breakdowns, cluster metadata, and any requested trace attributions. Supported hosts can inspect example turns and open the investigation in Forge."""
 
 
 def register_agent_lens_insights_resource(mcp: FastMCP) -> None:
@@ -649,7 +649,18 @@ async def render_agent_lens_insights(
         results = [coverage_res, *await asyncio.gather(*tasks)]
     else:
         results = list(await asyncio.gather(coverage_call, *tasks))
-    coverage_res, clustering_res, failure_bd_res, intent_bd_res, failure_cl_res, intent_cl_res = results[:6]
+    for index, name in (
+        (1, "Clustering status"),
+        (4, "Failure clusters"),
+        (5, "Intent clusters"),
+        (6, "Failure attributions"),
+    ):
+        if index < len(results) and not isinstance(results[index], ToolErrorJSON):
+            response = results[index]
+            if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+                results[index] = tool_error_json(
+                    structured_error("agent_lens_invalid_response", f"{name} data unavailable.")
+                )
     # The clusters endpoint supplies project-level labels. Only filtered
     # breakdowns carry counts and shares for the selected agent.
     for index in (2, 3):
@@ -666,7 +677,7 @@ async def render_agent_lens_insights(
             results[index] = tool_error_json(
                 structured_error("agent_lens_invalid_response", "Breakdown data unavailable.")
             )
-    failure_bd_res, intent_bd_res = results[2:4]
+    coverage_res, clustering_res, failure_bd_res, intent_bd_res, failure_cl_res, intent_cl_res = results[:6]
     attributions_res = results[6] if len(results) > 6 else None
 
     fatal_codes = {"agent_lens_not_configured", "auth_required", "agent_lens_forbidden"}
@@ -729,6 +740,11 @@ async def render_agent_lens_insights(
         "failureClusters": not isinstance(failure_cl_res, ToolErrorJSON),
         "intentClusters": not isinstance(intent_cl_res, ToolErrorJSON),
     }
+    if attributions_res is not None:
+        availability["failureAttributions"] = not isinstance(attributions_res, ToolErrorJSON)
+    if latest_window and coverage["latestWeek"] is None:
+        for key in ("failure", "intent", "failureClusters", "intentClusters"):
+            availability[key] = False
     for section, kind in ((failure_section, "failure"), (intent_section, "intent")):
         if not availability[kind]:
             section.update(turnCount=None, failingTurnCount=None, categories=[], clusters=[])

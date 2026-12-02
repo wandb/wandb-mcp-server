@@ -1140,7 +1140,9 @@ function render(): void {
     "Failing turns",
     payload.availability?.failure === false ? "Unavailable" : `${failingTurns.toLocaleString("en-US")} (${formatPct(failingShare)})`,
   );
-  appendMetaItem(kpiStripEl, "Window", payload.window.startAt.slice(0, 10) + " – " + payload.window.endAt.slice(0, 10) + " UTC");
+  appendMetaItem(kpiStripEl, "Window", payload.window.source === "unclassified"
+    ? "Awaiting first classification"
+    : payload.window.startAt.slice(0, 10) + " – " + payload.window.endAt.slice(0, 10) + " UTC");
   const latestClusterRun =
     payload.clusteringStatus.find((c) => c.signatureType === state.activeTab && c.completedAt) ??
     payload.clusteringStatus.find((c) => c.completedAt);
@@ -1190,9 +1192,9 @@ function render(): void {
   if (activeCategories.length === 0) {
     workspaceEl.hidden = true;
     emptyEl.hidden = false;
-    emptyEl.textContent = payload.availability?.[state.activeTab] === false
-      ? "This breakdown is unavailable. Refresh to try again."
-      : payload.window.source === "unclassified" ? "No classified week is available for this project."
+    emptyEl.textContent = payload.window.source === "unclassified"
+      ? "No classified week is available for this project."
+      : payload.availability?.[state.activeTab] === false ? "This breakdown is unavailable."
       : state.activeTab === "failure"
         ? "No agent failures recorded in this time window."
         : "No classified user intents recorded in this time window.";
