@@ -321,7 +321,7 @@ async function main() {
     await frame.locator("#ali-open-forge-btn").click();
     await page.waitForFunction(() => window.__MCP_APP_TEST_HOST__.openedLinks.length === 1);
     assert.deepEqual(await page.evaluate(() => window.__MCP_APP_TEST_HOST__.openedLinks), [
-      "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv-stripe-8841/thread/turns/trace-stripe-8841",
+      "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv-stripe-8841/spans/turns/trace-stripe-8841/spans/span-tool-8841",
     ]);
 
     await page.evaluate(async () => {

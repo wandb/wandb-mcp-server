@@ -197,6 +197,12 @@ describe("Insights schema, markdown brief & state reducer", () => {
       },
     });
     expect(buildActiveForgeLink(state)).toBe(
+      "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv-stripe-8841/spans/turns/trace-stripe-8841/spans/span-tool-8841",
+    );
+    expect(buildActiveForgeLink({
+      ...state,
+      selectedContext: { ...state.selectedContext!, evidenceSpanIds: [] },
+    })).toBe(
       "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv-stripe-8841/thread/turns/trace-stripe-8841",
     );
   });

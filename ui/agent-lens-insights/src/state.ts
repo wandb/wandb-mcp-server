@@ -393,6 +393,7 @@ export function buildActiveForgeLink(state: InsightsState): string | null {
       project: payload.projectName,
       conversationId: sel.conversationId,
       traceId: sel.traceId,
+      spanId: sel.evidenceSpanIds[0],
     });
   }
   if (sel?.categoryId) {
