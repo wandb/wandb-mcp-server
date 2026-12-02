@@ -1057,3 +1057,10 @@ textarea:focus-visible,
     opacity: 0.45;
   }
 }
+
+@media (max-width: 480px) {
+  .ar-header { align-items: flex-start; }
+  .ar-header-left { flex-wrap: wrap; }
+  .ar-title, .ar-scope-pill { min-width: 0; }
+  .ar-phase-pill { max-width: 100%; flex-wrap: wrap; }
+}

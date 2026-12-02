@@ -1601,7 +1601,7 @@ def register_tools(mcp_instance: FastMCP, selection: RuntimeSelection | None = N
     async def render_agent_lens_insights_tool(
         entity_name: str,
         project_name: str,
-        window_days: Literal[1, 7, 14, 30] = 7,
+        window_days: Optional[Literal[1, 7, 14, 30]] = None,
         start_at: Optional[str] = None,
         end_at: Optional[str] = None,
         agent_name: Optional[str] = None,
@@ -1650,6 +1650,7 @@ def register_tools(mcp_instance: FastMCP, selection: RuntimeSelection | None = N
                 title: Optional[str] = None,
                 allowed_network_domains: Optional[List[str]] = None,
                 network_access_mode: Optional[Literal["prompt", "auto_safe", "auto_public", "deny"]] = None,
+                permission_decision: Optional[Literal["grant", "offline"]] = None,
                 ctx: Optional[Context] = None,
             ) -> Dict[str, Any]:
                 return _aria_result_or_tool_error(
@@ -1664,6 +1665,7 @@ def register_tools(mcp_instance: FastMCP, selection: RuntimeSelection | None = N
                             include_turn=include_turn,
                             allowed_network_domains=allowed_network_domains,
                             network_access_mode=network_access_mode,
+                            permission_decision=permission_decision,
                             ctx=ctx,
                         ),
                         access_mode=effective_access_mode,

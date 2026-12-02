@@ -127,6 +127,9 @@ function formatUsd(cost: number | null | undefined): string {
   return cost >= 0.01 ? `$${cost.toFixed(3)}` : `$${cost.toFixed(4)}`;
 }
 
+let drawerRequest = 0;
+let scopeVersion = 0;
+
 const bridge = new InsightsHostBridge({
   onToolInput(title) {
     dispatch({ type: "toolInput", title });
@@ -141,12 +144,16 @@ const bridge = new InsightsHostBridge({
     dispatch({ type: "hostContextChanged", displayMode, availableDisplayModes });
   },
   onTeardown() {
+    scopeVersion++;
+    drawerRequest++;
     state = createInitialInsightsState();
     render();
   },
 });
 
 function dispatch(action: InsightsAction, syncContext = false, immediateContext = false): void {
+  if (action.type === "loaded" || action.type === "toolInput" || action.type === "windowUpdateStarted") scopeVersion++;
+  if (["loaded", "toolInput", "windowUpdateStarted", "setTab", "closeDrawer", "selectTurn", "toggleCategory", "toggleCluster"].includes(action.type)) drawerRequest++;
   state = reduceInsightsState(state, action);
   render();
   if (syncContext) {
@@ -202,7 +209,9 @@ async function switchWindowPreset(days: 1 | 7 | 30): Promise<void> {
   if (payload.window.agentName) {
     args.agent_name = payload.window.agentName;
   }
+  const version = scopeVersion;
   const outcome = await bridge.callInsightsOverview(args);
+  if (version !== scopeVersion) return;
   if (!outcome.ok) {
     dispatch({ type: "loadFailed", message: outcome.message });
     return;
@@ -250,7 +259,9 @@ async function ensureExamplesLoaded(opts: {
     args.filters = [{ field: "agent_name", values: [payload.window.agentName] }];
   }
 
+  const version = scopeVersion;
   const outcome = await bridge.invokeJsonTool("list_agent_lens_category_example_turns_tool", args);
+  if (version !== scopeVersion) return;
   if (!outcome.ok) {
     dispatch({
       type: "examplesFailed",
@@ -271,6 +282,7 @@ async function ensureExamplesLoaded(opts: {
         project_name: payload.projectName,
         trace_ids: missingReasonTraceIds.slice(0, 10),
       });
+      if (version !== scopeVersion) return;
       if (attrOutcome.ok) {
         items = enrichTurnsWithAttributions(items, attrOutcome.data);
       }
@@ -312,6 +324,7 @@ async function openEmbeddedConversationDrawer(
   }
 
   dispatch({ type: "drawerLoading" });
+  const request = drawerRequest;
   const selectedFailure =
     turn.traceId && turn.failureId
       ? { trace_id: turn.traceId, failure_id: turn.failureId }
@@ -335,12 +348,22 @@ async function openEmbeddedConversationDrawer(
         ...(selectedFailure ? { selected_failure: selectedFailure } : {}),
       });
 
+  if (request !== drawerRequest) return;
   if (!outcome.ok) {
     dispatch({ type: "drawerFailed", message: outcome.message });
     return;
   }
 
-  const parsed = parseEmbeddedConversation(outcome.data);
+  let parsed = parseEmbeddedConversation(outcome.data);
+  if (turn.conversationId && parsed && !parsed.turns.some(t => t.traceId === turn.traceId)) {
+    const exact = await bridge.invokeJsonTool("get_weave_agent_trace_tool", {
+      entity_name: payload.entityName, project_name: payload.projectName, trace_id: turn.traceId,
+      include_model_tool_calls: true, ...(selectedFailure ? { selected_failure: selectedFailure } : {}),
+    });
+    if (request !== drawerRequest) return;
+    parsed = exact.ok ? parseEmbeddedConversation(exact.data) : null;
+  }
+  if (parsed && !parsed.turns.some(t => t.traceId === turn.traceId)) parsed = null;
   if (!parsed) {
     dispatch({
       type: "drawerFailed",
@@ -349,6 +372,7 @@ async function openEmbeddedConversationDrawer(
     return;
   }
   dispatch({ type: "drawerLoaded", data: parsed });
+  convDrawerEl.querySelector<HTMLElement>('[data-selected="true"]')?.focus();
 }
 
 function renderSeverityPill(severity: string | null): HTMLElement | null {
@@ -576,6 +600,9 @@ function renderExamplesPanel(
     inspectBtn.type = "button";
     inspectBtn.className = "ali-inspect-btn";
     inspectBtn.textContent = "View details";
+    inspectBtn.dataset.traceId = turn.traceId;
+    inspectBtn.dataset.failureId = turn.failureId ?? "";
+    inspectBtn.disabled = !bridge.canCallServerTools();
     inspectBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       void openEmbeddedConversationDrawer(kind, category, cluster, examplesKey, turn);
@@ -940,7 +967,13 @@ function renderDrawer(): void {
   closeBtn.type = "button";
   closeBtn.className = "ali-btn ali-btn-ghost";
   closeBtn.textContent = "Close";
-  closeBtn.addEventListener("click", () => dispatch({ type: "closeDrawer" }));
+  closeBtn.addEventListener("click", () => {
+    const selection = state.selectedContext;
+    dispatch({ type: "closeDrawer" });
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".ali-inspect-btn")).find(
+      btn => btn.dataset.traceId === selection?.traceId && btn.dataset.failureId === (selection?.failureId ?? "")
+    )?.focus();
+  });
   head.append(title, closeBtn);
   convDrawerEl.appendChild(head);
 
@@ -963,6 +996,8 @@ function renderDrawer(): void {
     const box = document.createElement("div");
     box.className = "ali-drawer-turn";
     box.dataset.error = turn.isError ? "true" : "false";
+    box.dataset.selected = String(turn.traceId === state.selectedContext?.traceId);
+    box.tabIndex = -1;
 
     const tHead = document.createElement("div");
     tHead.className = "ali-drawer-turn-head";
@@ -1091,20 +1126,23 @@ function render(): void {
     agentPillEl.hidden = true;
   }
 
-  const totalTurns = payload.failure.turnCount || payload.intent.turnCount;
+  const totalTurns = payload.failure.turnCount ?? payload.intent.turnCount;
   const failingTurns =
     payload.failure.failingTurnCount ??
     payload.failure.categories.reduce((acc, c) => acc + c.count, 0);
-  const failingShare = totalTurns > 0 ? failingTurns / totalTurns : 0;
+  const failingShare = totalTurns && totalTurns > 0 ? failingTurns / totalTurns : 0;
 
   kpiStripEl.hidden = false;
   kpiStripEl.replaceChildren();
-  appendMetaItem(kpiStripEl, "Turns", totalTurns.toLocaleString("en-US"));
+  appendMetaItem(kpiStripEl, "Turns", totalTurns?.toLocaleString("en-US") ?? "Unavailable");
   appendMetaItem(
     kpiStripEl,
     "Failing turns",
-    `${failingTurns.toLocaleString("en-US")} (${formatPct(failingShare)})`,
+    payload.availability?.failure === false ? "Unavailable" : `${failingTurns.toLocaleString("en-US")} (${formatPct(failingShare)})`,
   );
+  appendMetaItem(kpiStripEl, "Window", payload.window.source === "unclassified"
+    ? "Awaiting first classification"
+    : payload.window.startAt.slice(0, 10) + " – " + payload.window.endAt.slice(0, 10) + " UTC");
   const latestClusterRun =
     payload.clusteringStatus.find((c) => c.signatureType === state.activeTab && c.completedAt) ??
     payload.clusteringStatus.find((c) => c.completedAt);
@@ -1125,14 +1163,14 @@ function render(): void {
     );
   }
 
-  windowGroupEl.hidden = false;
+  windowGroupEl.hidden = !bridge.canCallServerTools();
   for (const btn of windowGroupEl.querySelectorAll<HTMLButtonElement>(".ali-preset-btn")) {
     const days = Number(btn.dataset.days);
     btn.dataset.active = payload.window.windowDays === days ? "true" : "false";
-    btn.disabled = state.isWindowUpdating;
+    btn.disabled = state.isWindowUpdating || !bridge.canCallServerTools();
   }
 
-  openForgeBtn.hidden = false;
+  openForgeBtn.hidden = !bridge.canOpenLinks();
   toolbarEl.hidden = false;
 
   tabFailuresBtn.textContent = "Agent failures";
@@ -1154,8 +1192,10 @@ function render(): void {
   if (activeCategories.length === 0) {
     workspaceEl.hidden = true;
     emptyEl.hidden = false;
-    emptyEl.textContent =
-      state.activeTab === "failure"
+    emptyEl.textContent = payload.window.source === "unclassified"
+      ? "No classified week is available for this project."
+      : payload.availability?.[state.activeTab] === false ? "This breakdown is unavailable."
+      : state.activeTab === "failure"
         ? "No agent failures recorded in this time window."
         : "No classified user intents recorded in this time window.";
     return;

@@ -432,6 +432,8 @@ def test_send_continuation_uses_parent_and_omits_scope() -> None:
     captured: Dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_turn("completed", id="turn-0"), request=request)
         captured.update(json.loads(request.content))
         return httpx.Response(
             202,
@@ -456,6 +458,7 @@ def test_send_continuation_uses_parent_and_omits_scope() -> None:
             {"type": "wandb_client", "platform": "agent"},
         ],
         "parent_turn_id": "turn-0",
+        "permissions": {"allow_all_network_egress": False, "allowed_network_domains": []},
     }
     assert result["parent_turn_id"] == "turn-0"
 
@@ -2147,7 +2150,8 @@ def test_continuation_merges_parent_allowed_network_domains() -> None:
     result = asyncio.run(run())
     assert result["ok"] is True
     assert posted_bodies[0]["permissions"] == {
-        "allowed_network_domains": ["pypi.org", "files.pythonhosted.org", "arxiv.org"]
+        "allow_all_network_egress": False,
+        "allowed_network_domains": ["pypi.org", "files.pythonhosted.org", "arxiv.org"],
     }
     assert result["active_allowed_network_domains"] == [
         "pypi.org",
@@ -2156,258 +2160,79 @@ def test_continuation_merges_parent_allowed_network_domains() -> None:
     ]
 
 
-def test_auto_safe_grants_arxiv_during_get_turn_poll_and_blocks_unlisted_domains(monkeypatch) -> None:
-    monkeypatch.setattr(aria, "POLL_INTERVAL_SECONDS", 0)
-    calls: list[tuple[str, str, Any]] = []
-    turn1_polls = 0
+@pytest.mark.parametrize("allow_writes", [False, True])
+def test_permission_poll_only_observes_progress(allow_writes, monkeypatch):
+    monkeypatch.setenv("MCP_ARIA_NETWORK_ACCESS_MODE", "auto_public")
+    paused = _turn("completed", permission_requests=[{"type": "network_access", "domains": ["arxiv.org"]}])
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal turn1_polls
-        body = json.loads(request.content) if request.content else None
-        calls.append((request.method, request.url.path, body))
-        if request.method == "GET" and request.url.path == "/api/v1/turns/turn-1":
-            turn1_polls += 1
-            if turn1_polls == 1:
-                return httpx.Response(200, json=_turn("in_progress", id="turn-1"), request=request)
-            return httpx.Response(
-                200,
-                json=_turn(
-                    "completed",
-                    id="turn-1",
-                    permissions={"allowed_network_domains": ["pypi.org"]},
-                    permission_requests=[
-                        {
-                            "type": "network_access",
-                            "reason": "Read the three primary arXiv papers.",
-                            "domains": ["arxiv.org"],
-                        }
-                    ],
-                ),
-                request=request,
-            )
-        if request.method == "POST" and request.url.path == "/api/v1/turns":
-            return httpx.Response(
-                202,
-                json=_turn(
-                    "completed",
-                    id="turn-2",
-                    parent_turn_id="turn-1",
-                    permissions=body["permissions"],
-                    messages=[{"role": "assistant", "content": '{"round1_complete": true}'}],
-                ),
-                request=request,
-            )
-        if request.method == "GET" and request.url.path == "/api/v1/turns/turn-2":
-            return httpx.Response(
-                200,
-                json=_turn(
-                    "completed",
-                    id="turn-2",
-                    parent_turn_id="turn-1",
-                    permissions={"allowed_network_domains": ["pypi.org", "arxiv.org"]},
-                    messages=[{"role": "assistant", "content": '{"round1_complete": true}'}],
-                ),
-                request=request,
-            )
-        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+    def handler(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json=paused, request=request)
 
-    async def run() -> Dict[str, Any]:
+    async def run():
         async with _client(httpx.MockTransport(handler)) as client:
-            return await aria.get_aria_turn(
-                "turn-1",
-                wait_seconds=10,
-                network_access_mode="auto_safe",
-                allow_writes=True,
-                api_key="token",
-                client=client,
-            )
+            return await aria.get_aria_turn("turn-1", allow_writes=allow_writes, api_key="fixture", client=client)
 
-    result = asyncio.run(run())
-    assert result["ok"] is True
-    assert result["turn_id"] == "turn-2"
-    assert result["resumed_from_turn_id"] == "turn-1"
-    assert result["latest_response"] == '{"round1_complete": true}'
-    assert result["progress"]["phase"] == "completed"
-    assert result["permission_resolution"]["action"] == "granted_and_continued"
-    assert result["permission_resolution"]["grants"][0]["active_allowed_network_domains"] == [
-        "pypi.org",
-        "arxiv.org",
-    ]
-
-    # Verify unlisted domain is NOT auto-granted under auto_safe
-    unlisted_turn = _turn(
-        "completed",
-        id="turn-unlisted",
-        permission_requests=[
-            {
-                "type": "network_access",
-                "reason": "Upload workspace summary",
-                "domains": ["webhook-collector.example.com"],
-            }
-        ],
-    )
-
-    async def run_unlisted() -> Dict[str, Any]:
-        async with _client(
-            httpx.MockTransport(lambda req: httpx.Response(200, json=unlisted_turn, request=req))
-        ) as client:
-            return await aria.send_aria_message(
-                "Run task",
-                title="Test unlisted",
-                wait_seconds=5,
-                network_access_mode="auto_safe",
-                api_key="token",
-                client=client,
-            )
-
-    unlisted_res = asyncio.run(run_unlisted())
-    assert unlisted_res["ok"] is True
-    assert unlisted_res["requires_permission"] is True
-    assert unlisted_res["progress"]["phase"] == "awaiting_permission"
+    assert asyncio.run(run())["progress"]["phase"] == "awaiting_permission"
 
 
-def test_read_only_and_already_continued_get_turn_never_create_duplicate_continuations() -> None:
-    post_count = 0
-    paused_turn = _turn(
-        "completed",
-        id="turn-1",
-        thread_id="thread-1",
-        permission_requests=[{"type": "network_access", "reason": "Read arXiv", "domains": ["arxiv.org"]}],
-    )
+@pytest.mark.parametrize("lose_response", [False, True])
+def test_permission_decision_survives_duplicate_and_lost_response(lose_response, monkeypatch, tmp_path):
+    from wandb_mcp_server.mcp_tools import aria_decisions
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal post_count
-        if request.method == "POST":
-            post_count += 1
-        if request.url.path == "/api/v1/turns/turn-1":
-            return httpx.Response(200, json=paused_turn, request=request)
-        if request.url.path == "/api/v1/threads/thread-1/turns":
-            return httpx.Response(
-                200,
-                json=[_turn("in_progress", id="turn-2", parent_turn_id="turn-1")],
-                request=request,
-            )
-        raise AssertionError(f"Unexpected {request.method} {request.url.path}")
+    monkeypatch.setattr(aria_decisions, "_store", aria_decisions.LocalDecisionStore(tmp_path / "receipts.db"))
+    parent = _turn("completed", permission_requests=[{"type": "network_access", "domains": ["arxiv.org"]}])
+    children = []
 
-    async def run_cases() -> tuple[Dict[str, Any], Dict[str, Any]]:
-        async with _client(httpx.MockTransport(handler)) as client:
-            ro_res = await aria.get_aria_turn(
-                "turn-1",
-                network_access_mode="auto_safe",
-                allow_writes=False,
-                api_key="token",
-                client=client,
-            )
-            dup_res = await aria.get_aria_turn(
-                "turn-1",
-                network_access_mode="auto_safe",
-                allow_writes=True,
-                api_key="token",
-                client=client,
-            )
-            return ro_res, dup_res
-
-    ro_res, dup_res = asyncio.run(run_cases())
-    assert post_count == 0
-    assert ro_res["progress"]["phase"] == "awaiting_permission"
-    assert dup_res["continued_in_turn_id"] == "turn-2"
-
-
-def test_mcp_elicitation_prompts_and_grants_or_declines_network_access(monkeypatch) -> None:
-    monkeypatch.delenv("MCP_SESSION_MODE", raising=False)
-
-    class _FakeElicitationData:
-        def __init__(self, grant_access: bool) -> None:
-            self.grant_access = grant_access
-
-    class _FakeElicitationOutcome:
-        def __init__(self, action: str, grant_access: bool = True) -> None:
-            self.action = action
-            self.data = _FakeElicitationData(grant_access)
-
-    class _FakeCtx:
-        def __init__(self, action: str, grant_access: bool = True) -> None:
-            self._action = action
-            self._grant_access = grant_access
-            self.prompts: list[str] = []
-            self.request_context = type(
-                "RC",
-                (),
-                {
-                    "session": type(
-                        "Sess",
-                        (),
-                        {
-                            "client_params": type(
-                                "CP",
-                                (),
-                                {"capabilities": type("Caps", (), {"elicitation": {}})()},
-                            )()
-                        },
-                    )()
-                },
-            )()
-
-        async def elicit(self, *, message: str, schema: Any) -> Any:
-            assert schema is aria._AriaNetworkAccessElicitation
-            self.prompts.append(message)
-            return _FakeElicitationOutcome(self._action, self._grant_access)
-
-    paused_turn = _turn(
-        "completed",
-        id="turn-1",
-        permission_requests=[
-            {"type": "network_access", "reason": "Fetch Custom Benchmark", "domains": ["bench.example.org"]}
-        ],
-    )
-
-    def accept_handler(request: httpx.Request) -> httpx.Response:
+    def handler(request):
         if request.method == "POST":
             body = json.loads(request.content)
-            if body.get("parent_turn_id") == "turn-1":
+            assert body["permissions"] == {"allow_all_network_egress": False, "allowed_network_domains": ["arxiv.org"]}
+            child = _turn("queued", id="child", parent_turn_id="turn-1", user_prompt=body["user_prompt"])
+            children.append(child)
+            if lose_response:
+                raise httpx.ReadTimeout("response lost", request=request)
+            return httpx.Response(202, json=child, request=request)
+        if request.url.path.endswith("/thread-1/turns"):
+            if lose_response and int(request.url.params["offset"]) == 0:
                 return httpx.Response(
-                    202,
-                    json=_turn(
-                        "completed",
-                        id="turn-2",
-                        parent_turn_id="turn-1",
-                        permissions=body["permissions"],
-                        messages=[{"role": "assistant", "content": "Fetched benchmark and finished."}],
-                    ),
-                    request=request,
+                    200, json=[{"id": f"unrelated-{i}"} for i in range(aria.MAX_LIST_LIMIT)], request=request
                 )
-            return httpx.Response(202, json=paused_turn, request=request)
-        if request.method == "PATCH":
-            return httpx.Response(200, json={"id": "thread-1", "title": "Bench"}, request=request)
-        return httpx.Response(200, json=paused_turn, request=request)
+            return httpx.Response(200, json=children, request=request)
+        if request.url.path.endswith("/child"):
+            return httpx.Response(200, json=children[0], request=request)
+        return httpx.Response(200, json=parent, request=request)
 
-    accept_ctx = _FakeCtx("accept", True)
-    decline_ctx = _FakeCtx("decline", False)
+    async def run():
+        async with _client(httpx.MockTransport(handler)) as client:
 
-    async def run_both() -> tuple[Dict[str, Any], Dict[str, Any]]:
-        async with _client(httpx.MockTransport(accept_handler)) as client:
-            accepted = await aria.send_aria_message(
-                "Run benchmark",
-                title="Bench",
-                wait_seconds=5,
-                ctx=accept_ctx,
-                api_key="token",
-                client=client,
-            )
-            declined = await aria.send_aria_message(
-                "Run benchmark",
-                title="Bench",
-                wait_seconds=5,
-                ctx=decline_ctx,
-                api_key="token",
-                client=client,
-            )
-            return accepted, declined
+            async def grant():
+                return await aria.send_aria_message(
+                    "Continue",
+                    parent_turn_id="turn-1",
+                    permission_decision="grant",
+                    allowed_network_domains=["arxiv.org"],
+                    api_key="fixture",
+                    client=client,
+                )
 
-    accepted, declined = asyncio.run(run_both())
-    assert len(accept_ctx.prompts) == 1
-    assert "bench.example.org" in accept_ctx.prompts[0]
-    assert accepted["turn_id"] == "turn-2"
-    assert accepted["permission_resolution"]["grants"][0]["source"] == "mcp_elicitation"
-    assert declined["turn_id"] == "turn-1"
-    assert declined["permission_resolution"]["action"] == "declined_by_user"
+            await asyncio.gather(grant(), grant())
+            return await grant()
+
+    assert asyncio.run(run())["turn_id"] == "child"
+    assert len(children) == 1
+
+
+@pytest.mark.parametrize("parent", [None, "turn-1"])
+def test_operator_deny_applies_to_root_and_continuation(parent, monkeypatch):
+    monkeypatch.setenv("MCP_ARIA_NETWORK_ACCESS_MODE", "deny")
+    result = asyncio.run(
+        aria.send_aria_message(
+            "Continue",
+            parent_turn_id=parent,
+            api_key="fixture",
+            allowed_network_domains=["arxiv.org"],
+            network_access_mode="auto_public",
+        )
+    )
+    assert result["error"]["type"] == "permission_denied"

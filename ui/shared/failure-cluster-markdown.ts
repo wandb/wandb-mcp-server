@@ -87,9 +87,6 @@ export function rangeParamForWindow(window: {
   endAt: string;
   windowDays?: number | null;
 }): string {
-  if (window.windowDays === 1) return "24h";
-  if (window.windowDays === 7) return "7d";
-  if (window.windowDays === 30) return "30d";
   const startMs = Date.parse(window.startAt);
   const endMs = Date.parse(window.endAt);
   if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
@@ -105,7 +102,7 @@ export function buildInsightsSelectionUrl(opts: {
   insightType: "failure" | "intent";
   categoryId: string;
   clusterId?: string | null;
-  window: { startAt: string; endAt: string; windowDays?: number | null };
+  window: { startAt: string; endAt: string; windowDays?: number | null; agentName?: string | null };
 }): string {
   const origin = extractForgeOrigin(opts.forgeUrl);
   const path = [
@@ -121,6 +118,7 @@ export function buildInsightsSelectionUrl(opts: {
       id: opts.insightType,
       value: { operator: "eq", value: [filterVal] },
     },
+    ...(opts.window.agentName ? [{ id: "agent", value: { operator: "eq", value: [opts.window.agentName] } }] : []),
   ]);
   const params = new URLSearchParams({
     range: rangeParamForWindow(opts.window),

@@ -67,7 +67,7 @@ export const InsightsClusterSchema = z.object({
 });
 
 export const SignatureSectionSchema = z.object({
-  turnCount: z.number().default(0),
+  turnCount: z.number().nullable().default(0),
   failingTurnCount: z.number().nullable().default(null),
   categories: z.array(InsightsCategorySchema).default([]),
   clusters: z.array(InsightsClusterSchema).default([]),
@@ -101,6 +101,7 @@ export const InsightsPayloadSchema = z.object({
     startAt: z.string(),
     endAt: z.string(),
     windowDays: z.number().nullable().default(null),
+    source: z.enum(["latest_classified_week", "trailing", "explicit", "unclassified"]).optional(),
     agentName: z.string().nullable().default(null),
   }),
   coverage: z.object({
@@ -121,6 +122,7 @@ export const InsightsPayloadSchema = z.object({
   failure: SignatureSectionSchema,
   intent: SignatureSectionSchema,
   failureAttributions: z.array(FailureAttributionItemSchema).default([]),
+  availability: z.record(z.string(), z.boolean()).optional(),
   warnings: z.array(z.string()).default([]),
 });
 

@@ -63,7 +63,7 @@ def render(config=None, **kwargs):
 
 
 def test_happy_path_shape_and_text(history):
-    result = render({"chartTitle": "Loss"}, run_ids=["a", "b"])
+    result = render({"chartTitle": "Loss"}, run_ids=["a", "b"], min_step=0, max_step=2)
     data = result.structuredContent
     assert not result.isError
     assert data["schema"] == "wandb.graph/v1"
@@ -74,6 +74,9 @@ def test_happy_path_shape_and_text(history):
     assert data["seriesStylesById"][s["seriesId"]]["color"] == line_plot.PALETTE[0]
     assert data["effectiveConfig"]["groupAgg"] == "mean"
     assert "first=1, last=5, min=1, max=5" in result.content[0].text
+    assert "Runs a, b | Metrics loss" in result.content[0].text
+    assert "Requested steps [0, 2] inclusive" in result.content[0].text
+    assert "_step=[0, 2]" in result.content[0].text
     assert "[{" not in result.content[0].text
     assert len(line_plot.LINE_PLOT_DESCRIPTION) <= 4000
 
