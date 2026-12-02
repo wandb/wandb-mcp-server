@@ -2194,6 +2194,10 @@ def test_permission_decision_survives_duplicate_and_lost_response(lose_response,
                 raise httpx.ReadTimeout("response lost", request=request)
             return httpx.Response(202, json=child, request=request)
         if request.url.path.endswith("/thread-1/turns"):
+            if lose_response and int(request.url.params["offset"]) == 0:
+                return httpx.Response(
+                    200, json=[{"id": f"unrelated-{i}"} for i in range(aria.MAX_LIST_LIMIT)], request=request
+                )
             return httpx.Response(200, json=children, request=request)
         if request.url.path.endswith("/child"):
             return httpx.Response(200, json=children[0], request=request)

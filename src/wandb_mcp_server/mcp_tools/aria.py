@@ -1806,46 +1806,44 @@ def _merge_domain_lists(existing: Sequence[str], added: Sequence[str]) -> List[s
     return out
 
 
-async def _find_existing_child_turn_id(
-    client: httpx.AsyncClient,
-    turn: Dict[str, Any],
-) -> Optional[str]:
-    """Return a child/newer turn_id if `turn` has already been continued in its thread."""
-    thread_id = turn.get("thread_id")
-    current_id = str(turn.get("id") or "")
-    if not isinstance(thread_id, str) or not thread_id or not current_id:
+async def _recover_permission_child(
+    client: httpx.AsyncClient, parent: Dict[str, Any], key: str
+) -> Dict[str, Any] | None:
+    thread_id = _bounded_identifier(parent.get("thread_id"))
+    parent_id = parent["id"]
+    if not thread_id:
         return None
-    encoded_thread_id = quote(thread_id, safe="")
-    try:
+    marker = {"type": "wandb_mcp_permission_decision", "receipt": key}
+    for offset in range(0, 4 * MAX_LIST_LIMIT, MAX_LIST_LIMIT):
         _, turns = await _request_json(
             client,
             "GET",
-            f"/api/v1/threads/{encoded_thread_id}/turns",
+            f"/api/v1/threads/{quote(thread_id, safe='')}/turns",
             params={
                 "field_set": "metadata",
                 "sort_by": "created_at",
                 "sort_desc": "true",
-                "limit": 5,
-                "offset": 0,
+                "limit": MAX_LIST_LIMIT,
+                "offset": offset,
             },
         )
-    except AriaAPIError:
-        return None
-    if not isinstance(turns, list) or not turns:
-        return None
-    for candidate in turns:
-        if not isinstance(candidate, dict):
-            continue
-        cand_id = _bounded_identifier(candidate.get("id"))
-        if cand_id and candidate.get("parent_turn_id") == current_id:
-            candidate_turn = await _fetch_turn(client, cand_id)
-            parts = candidate_turn.get("user_prompt")
-            marker = {
-                "type": "wandb_mcp_permission_decision",
-                "receipt": decision_key(str(client.base_url), current_id),
-            }
-            if isinstance(parts, list) and marker in parts:
-                return cand_id
+        if not isinstance(turns, list):
+            return None
+        for candidate in turns:
+            if not isinstance(candidate, dict) or candidate.get("parent_turn_id") != parent_id:
+                continue
+            child_id = _bounded_identifier(candidate.get("id"))
+            if child_id:
+                child = await _fetch_turn(client, child_id)
+                if (
+                    child.get("parent_turn_id") == parent_id
+                    and child.get("thread_id") == thread_id
+                    and isinstance(child.get("user_prompt"), list)
+                    and marker in child["user_prompt"]
+                ):
+                    return child
+        if len(turns) < MAX_LIST_LIMIT or any(isinstance(row, dict) and row.get("id") == parent_id for row in turns):
+            break
     return None
 
 
@@ -1863,16 +1861,21 @@ async def _submit_permission_decision(
             "decision_store_unavailable", "Permission decision storage is unavailable.", retryable=False
         ) from exc
     if not reserved:
-        child = known or await _find_existing_child_turn_id(client, parent)
-        if child:
-            return await _fetch_turn(client, child)
-        raise AriaAPIError(
-            "decision_pending",
-            "A decision was already submitted for this parent. Refresh its thread to recover the result.",
-            retryable=False,
-        )
-    payload["user_prompt"].append({"type": "wandb_mcp_permission_decision", "receipt": key})
-    turn = await _request_turn(client, "POST", "/api/v1/turns", payload=payload)
+        if known:
+            child = await _fetch_turn(client, known)
+            if child.get("parent_turn_id") == parent["id"] and child.get("thread_id") == parent["thread_id"]:
+                return child
+            raise AriaAPIError("invalid_response", "Stored continuation does not match the parent.", retryable=False)
+        turn = await _recover_permission_child(client, parent, key)
+        if turn is None:
+            raise AriaAPIError(
+                "decision_pending",
+                "A decision was already submitted for this parent. Refresh its thread to recover the result.",
+                retryable=False,
+            )
+    else:
+        payload["user_prompt"].append({"type": "wandb_mcp_permission_decision", "receipt": key})
+        turn = await _request_turn(client, "POST", "/api/v1/turns", payload=payload)
     try:
         await asyncio.to_thread(store.complete, key, turn["id"])
     except (OSError, RuntimeError, sqlite3.Error):
