@@ -1222,6 +1222,8 @@ def register_tools(mcp_instance: FastMCP, selection: RuntimeSelection | None = N
 
             record_exception_diagnostics(e)
             if isinstance(e, ToolInputValidationError):
+                from wandb_mcp_server.mcp_tools.run_history import history_validation_retry
+
                 # History validators use server-authored messages and public
                 # field names, never argument values or upstream error text.
                 return tool_error_json(
@@ -1229,6 +1231,7 @@ def register_tools(mcp_instance: FastMCP, selection: RuntimeSelection | None = N
                         "error": "invalid_input",
                         "message": str(e),
                         "field": e.diagnostic_field,
+                        **history_validation_retry(e.diagnostic_field, samples, min_step, max_step, stream),
                         "retryable": False,
                     }
                 )

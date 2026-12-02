@@ -421,6 +421,7 @@ class ProjectedRunPage:
     has_more: bool
     requests: int
     next_cursor: str | None = None
+    item_cursors: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -910,6 +911,7 @@ def fetch_projected_runs(
     include_config = include_config or bool(config_keys)
     target = max(1, limit)
     items: list[dict[str, Any]] = []
+    item_cursors: list[str | None] = []
     page_cursor = cursor
     total_count = 0
     requests = 0
@@ -968,6 +970,8 @@ def fetch_projected_runs(
                     include_system_metrics=include_system_metrics,
                 )
             )
+            edge_cursor = edge.get("cursor")
+            item_cursors.append(edge_cursor if isinstance(edge_cursor, str) and edge_cursor else None)
             retained_edge = edge
             consumed_edges += 1
         cut_mid_page = consumed_edges < len(edges)
@@ -996,6 +1000,7 @@ def fetch_projected_runs(
         has_more=has_next_page,
         next_cursor=page_cursor if has_next_page else None,
         requests=requests,
+        item_cursors=tuple(item_cursors),
     )
 
 
