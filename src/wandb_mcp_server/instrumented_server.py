@@ -533,8 +533,10 @@ class InstrumentedFastMCP(FastMCP):
 
             graphql_state = GraphQLResultState()
             graphql_token = current_graphql_result_state.set(graphql_state)
+        registered_tool = None
         try:
             tool = self._tool_manager.get_tool(name)
+            registered_tool = tool is not None
             if tool is not None:
                 diagnostics.public_fields = frozenset(tool.parameters.get("properties", {}))
             cost_class, weight = _dispatch_tool_cost(name, arguments)
@@ -790,6 +792,7 @@ class InstrumentedFastMCP(FastMCP):
                 get_analytics_tracker().track_tool_call(
                     tool_name=name,
                     mcp_tool_name=name,
+                    registered_tool=registered_tool,
                     session_id=current_session_id.get(),
                     viewer_info=None,
                     params={
