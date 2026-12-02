@@ -11,7 +11,7 @@ export type ToolHandler = (
 ) => CallToolResult | Promise<CallToolResult>;
 
 export interface McpTestHostApi {
-  mount: (appHtml: string, initialContext?: McpUiHostContext) => Promise<void>;
+  mount: (appHtml: string, initialContext?: McpUiHostContext, interactive?: boolean) => Promise<void>;
   sendToolInput: (args: Record<string, unknown>) => Promise<void>;
   sendToolResult: (result: CallToolResult) => Promise<void>;
   setHostContext: (ctx: McpUiHostContext) => void;
@@ -47,7 +47,7 @@ window.__MCP_APP_TEST_HOST__ = {
     toolHandler = fn;
   },
 
-  async mount(appHtml: string, initialContext?: McpUiHostContext) {
+  async mount(appHtml: string, initialContext?: McpUiHostContext, interactive = true) {
     const container = document.getElementById("host-container")!;
     container.innerHTML = "";
 
@@ -75,12 +75,12 @@ window.__MCP_APP_TEST_HOST__ = {
     bridge = new AppBridge(
       null,
       { name: "PlaywrightTestHost", version: "1.0.0" },
-      {
+      interactive ? {
         openLinks: {},
         serverTools: {},
         logging: {},
         updateModelContext: { text: {}, structuredContent: {} },
-      },
+      } : {},
       { hostContext },
     );
 

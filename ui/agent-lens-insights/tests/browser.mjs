@@ -228,6 +228,7 @@ async function main() {
       { html: appHtmlWithCsp, payload30d: makeInsightsPayload(30), fixture: contractFixture },
     );
 
+    await page.addStyleTag({content: "#mcp-app-frame {width:390px!important;height:720px!important}"});
     const frame = page.frameLocator("#mcp-app-frame");
     await frame.locator("#ali-title").waitFor();
     assert.equal(await frame.locator("#ali-title").innerText(), "acme/support-agent");
@@ -308,6 +309,11 @@ async function main() {
       ),
     );
 
+    assert.equal(await frame.locator(".ali-drawer-turn:focus").count(), 1);
+    await frame.getByRole("button", {name: "Close", exact: true}).click();
+    assert.equal(await frame.locator(".ali-inspect-btn:focus").count(), 1);
+    await frame.locator(".ali-inspect-btn:focus").click();
+    await frame.locator(".ali-drawer-turn:focus").waitFor();
     // 6. Fullscreen + Open in Forge deep link (/agent-lens/acme/support-agent/conversations/...)
     await frame.locator("#ali-expand-btn").click();
     await frame.locator('#app-root[data-display-mode="fullscreen"]').waitFor({ state: "attached" });
@@ -325,6 +331,21 @@ async function main() {
       const last = window.__MCP_APP_TEST_HOST__.contextUpdates.at(-1);
       return Array.isArray(last?.content) && last.content.length === 0;
     });
+
+    const partial = makeInsightsPayload(7);
+    partial.failure = {turnCount: null, failingTurnCount: null, categories: [], clusters: []};
+    partial.availability = {failure:false, intent:true};
+    await page.evaluate(async ({html,payload}) => {
+      const host = window.__MCP_APP_TEST_HOST__;
+      await host.mount(html, {availableDisplayModes:["inline"]}, false);
+      await host.sendToolResult({content:[], structuredContent:payload});
+    }, {html:appHtmlWithCsp, payload:partial});
+    await frame.getByRole("tab", {name:"Agent failures"}).click();
+    assert.match(await frame.locator("#ali-empty").innerText(), /unavailable/i);
+    assert.match(await frame.locator("#ali-kpi-strip").innerText(), /Unavailable/);
+    assert.equal(await frame.locator("#ali-open-forge-btn").isVisible(), false);
+    assert.equal(await frame.locator(".ali-preset-btn").first().isVisible(), false);
+    await page.evaluate(() => window.__MCP_APP_TEST_HOST__.teardown());
 
     assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests}`);
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors}`);

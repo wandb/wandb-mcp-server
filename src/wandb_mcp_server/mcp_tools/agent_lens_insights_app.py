@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Literal, Optional
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
+from wandb_mcp_server.api_client import WandBServerBusy
 from wandb_mcp_server.config import structured_error
 from wandb_mcp_server.error_sanitizer import sanitize_sensitive_text
 from wandb_mcp_server.mcp_tools.agent_lens import (
@@ -20,12 +21,13 @@ from wandb_mcp_server.mcp_tools.agent_lens import (
     FAILURE_ATTRIBUTIONS_PATH,
     LATEST_WEEK_PATH,
     _bounded_list,
+    _classified_week,
     _breakdowns_path,
     _serialize_insights_filters,
     _validated_window,
     fetch_agent_lens_json,
 )
-from wandb_mcp_server.tool_results import ToolErrorJSON
+from wandb_mcp_server.tool_results import ToolErrorJSON, tool_error_json
 from wandb_mcp_server.wandb_urls import public_forge_agent_lens_url
 
 INSIGHTS_RESOURCE_URI = "ui://wandb/agent-lens-insights.html"
@@ -228,6 +230,7 @@ def _normalize_signature_section(
     breakdown_res: Any,
     clusters_res: Any,
     top_n_clusters: int,
+    agent_filtered: bool = False,
 ) -> Dict[str, Any]:
     bd_data = breakdown_res.get("data") if isinstance(breakdown_res, dict) else None
     if not isinstance(bd_data, dict):
@@ -279,7 +282,7 @@ def _normalize_signature_section(
                     continue
                 opt_meta = raw_cluster_options.get(cid, {})
                 c_share_raw = _safe_optional_float(opt_meta.get("share"))
-                if c_share_raw is not None and 0.0 <= c_share_raw <= 1.0:
+                if not agent_filtered and c_share_raw is not None and 0.0 <= c_share_raw <= 1.0:
                     c_share = round(c_share_raw, 4)
                 else:
                     c_share = round(c_count / turn_count, 4) if turn_count > 0 else 0.0
@@ -335,6 +338,8 @@ def _normalize_signature_section(
             cid = str(raw_cl.get("id") or "").strip()
             if not cid or cid in seen_cluster_ids:
                 continue
+            if agent_filtered and cid not in cluster_meta_from_bd:
+                continue
             seen_cluster_ids.add(cid)
             bd_meta = cluster_meta_from_bd.get(cid, {})
             cat_id = str(raw_cl.get("category") or bd_meta.get("categoryId") or "").strip() or None
@@ -343,7 +348,7 @@ def _normalize_signature_section(
             c_label = str(raw_cl.get("label") or bd_meta.get("label") or "").strip()
             display_title = c_title or c_label or cid
             c_share_raw = _safe_optional_float(raw_cl.get("share"))
-            if c_share_raw is not None:
+            if not agent_filtered and c_share_raw is not None:
                 c_share = round(c_share_raw / 100.0, 4) if c_share_raw > 1.0 else round(max(0.0, c_share_raw), 4)
             else:
                 c_share = float(bd_meta.get("share") or 0.0)
@@ -477,10 +482,17 @@ def _decode_warning(label: str, raw: ToolErrorJSON) -> tuple[Optional[str], Opti
     return err_code, f"{label}: {msg}"
 
 
+async def _fetch_section(path: str, **kwargs: Any) -> Any:
+    try:
+        return await fetch_agent_lens_json(path, **kwargs)
+    except WandBServerBusy:
+        return tool_error_json(structured_error("agent_lens_busy", "This section is temporarily busy. Retry later."))
+
+
 async def render_agent_lens_insights(
     entity_name: str,
     project_name: str,
-    window_days: int = 7,
+    window_days: Optional[int] = None,
     start_at: Optional[str] = None,
     end_at: Optional[str] = None,
     agent_name: Optional[str] = None,
@@ -519,12 +531,12 @@ async def render_agent_lens_insights(
         except ValueError as error:
             return _error_result("agent_lens_invalid_request", str(error))
     else:
-        if isinstance(window_days, bool) or window_days not in VALID_WINDOW_DAYS:
+        if window_days is not None and (isinstance(window_days, bool) or window_days not in VALID_WINDOW_DAYS):
             return _error_result("agent_lens_invalid_request", "window_days must be one of 1, 7, 14, or 30")
-        effective_window_days = int(window_days)
+        effective_window_days = window_days
         now = datetime.now(UTC).replace(microsecond=0)
         resolved_end = now.isoformat().replace("+00:00", "Z")
-        resolved_start = (now - timedelta(days=effective_window_days)).isoformat().replace("+00:00", "Z")
+        resolved_start = (now - timedelta(days=effective_window_days or 7)).isoformat().replace("+00:00", "Z")
         window_params = {"start_at": resolved_start, "end_at": resolved_end}
 
     cleaned_agent_name: Optional[str] = None
@@ -554,16 +566,28 @@ async def render_agent_lens_insights(
         "filters": bool(cleaned_agent_name),
     }
 
+    coverage_call = _fetch_section(
+        LATEST_WEEK_PATH,
+        tool_name=INSIGHTS_TOOL_NAME,
+        method="GET",
+        entity_name=entity,
+        project_name=project,
+        track_params=track_base,
+    )
+    latest_window = start_at is None and window_days is None
+    if latest_window:
+        coverage_res = await coverage_call
+        if isinstance(coverage_res, ToolErrorJSON):
+            return _error_from_tool_json(coverage_res)
+        try:
+            classified = _classified_week(coverage_res)
+        except (TypeError, ValueError):
+            return _error_result("agent_lens_invalid_response", "Invalid latest classified week")
+        if classified:
+            window_params = classified
+            breakdown_params.update(classified)
     tasks: List[Any] = [
-        fetch_agent_lens_json(
-            LATEST_WEEK_PATH,
-            tool_name=INSIGHTS_TOOL_NAME,
-            method="GET",
-            entity_name=entity,
-            project_name=project,
-            track_params=track_base,
-        ),
-        fetch_agent_lens_json(
+        _fetch_section(
             CLUSTERING_STATUS_PATH,
             tool_name=INSIGHTS_TOOL_NAME,
             method="GET",
@@ -571,7 +595,7 @@ async def render_agent_lens_insights(
             project_name=project,
             track_params=track_base,
         ),
-        fetch_agent_lens_json(
+        _fetch_section(
             _breakdowns_path("failure"),
             tool_name=INSIGHTS_TOOL_NAME,
             method="GET",
@@ -580,7 +604,7 @@ async def render_agent_lens_insights(
             track_params={**track_base, "signature_type": "failure"},
             params=breakdown_params,
         ),
-        fetch_agent_lens_json(
+        _fetch_section(
             _breakdowns_path("intent"),
             tool_name=INSIGHTS_TOOL_NAME,
             method="GET",
@@ -589,28 +613,28 @@ async def render_agent_lens_insights(
             track_params={**track_base, "signature_type": "intent"},
             params=breakdown_params,
         ),
-        fetch_agent_lens_json(
+        _fetch_section(
             CLUSTERS_PATH,
             tool_name=INSIGHTS_TOOL_NAME,
             method="GET",
             entity_name=entity,
             project_name=project,
             track_params={**track_base, "signature_type": "failure"},
-            params={**window_params, "type": "failure"},
+            params={**breakdown_params, "type": "failure"},
         ),
-        fetch_agent_lens_json(
+        _fetch_section(
             CLUSTERS_PATH,
             tool_name=INSIGHTS_TOOL_NAME,
             method="GET",
             entity_name=entity,
             project_name=project,
             track_params={**track_base, "signature_type": "intent"},
-            params={**window_params, "type": "intent"},
+            params={**breakdown_params, "type": "intent"},
         ),
     ]
     if cleaned_trace_ids:
         tasks.append(
-            fetch_agent_lens_json(
+            _fetch_section(
                 FAILURE_ATTRIBUTIONS_PATH,
                 tool_name=INSIGHTS_TOOL_NAME,
                 method="POST",
@@ -621,7 +645,10 @@ async def render_agent_lens_insights(
             )
         )
 
-    results = await asyncio.gather(*tasks)
+    if latest_window:
+        results = [coverage_res, *await asyncio.gather(*tasks)]
+    else:
+        results = list(await asyncio.gather(coverage_call, *tasks))
     coverage_res, clustering_res, failure_bd_res, intent_bd_res, failure_cl_res, intent_cl_res = results[:6]
     attributions_res = results[6] if len(results) > 6 else None
 
@@ -664,17 +691,30 @@ async def render_agent_lens_insights(
         failure_bd_res if not isinstance(failure_bd_res, ToolErrorJSON) else None,
         failure_cl_res if not isinstance(failure_cl_res, ToolErrorJSON) else None,
         top_n_clusters=top_n_clusters,
+        agent_filtered=bool(cleaned_agent_name),
     )
     intent_section = _normalize_signature_section(
         "intent",
         intent_bd_res if not isinstance(intent_bd_res, ToolErrorJSON) else None,
         intent_cl_res if not isinstance(intent_cl_res, ToolErrorJSON) else None,
         top_n_clusters=top_n_clusters,
+        agent_filtered=bool(cleaned_agent_name),
     )
     failure_attributions = _normalize_failure_attributions(
         attributions_res if (attributions_res is not None and not isinstance(attributions_res, ToolErrorJSON)) else None
     )
 
+    availability = {
+        "coverage": not isinstance(coverage_res, ToolErrorJSON),
+        "clustering": not isinstance(clustering_res, ToolErrorJSON),
+        "failure": not isinstance(failure_bd_res, ToolErrorJSON),
+        "intent": not isinstance(intent_bd_res, ToolErrorJSON),
+        "failureClusters": not isinstance(failure_cl_res, ToolErrorJSON),
+        "intentClusters": not isinstance(intent_cl_res, ToolErrorJSON),
+    }
+    for section, kind in ((failure_section, "failure"), (intent_section, "intent")):
+        if not availability[kind]:
+            section.update(turnCount=None, failingTurnCount=None, categories=[], clusters=[])
     structured_payload: Dict[str, Any] = {
         "schema": INSIGHTS_SCHEMA,
         "entityName": entity,
@@ -685,6 +725,9 @@ async def render_agent_lens_insights(
             "startAt": str(window_params["start_at"]),
             "endAt": str(window_params["end_at"]),
             "windowDays": effective_window_days,
+            "source": ("latest_classified_week" if coverage["latestWeek"] else "unclassified")
+            if latest_window
+            else ("explicit" if start_at else "trailing"),
             "agentName": cleaned_agent_name,
         },
         "coverage": coverage,
@@ -692,6 +735,7 @@ async def render_agent_lens_insights(
         "failure": failure_section,
         "intent": intent_section,
         "failureAttributions": failure_attributions,
+        "availability": availability,
         "warnings": warnings,
     }
 
@@ -758,6 +802,7 @@ async def render_agent_lens_insights(
             ],
         },
         "failure_attributions": failure_attributions[:10],
+        "availability": availability,
         "warnings": warnings,
     }
 

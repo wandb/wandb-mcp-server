@@ -112,7 +112,7 @@ try {
           },
         };
       }
-      if (name === "aria_send_message" && args.parent_turn_id === "turn-1") {
+      if (name === "aria_send_message" && args.parent_turn_id === "turn-1" && args.permission_decision === "grant") {
         return {
           structuredContent: {
             result: {
@@ -175,6 +175,7 @@ try {
     });
   }, appHtml);
 
+  await page.addStyleTag({content: "#mcp-app-frame {width:390px!important}"});
   const frame = page.frameLocator("#mcp-app-frame");
   await frame.locator(".ar-prompt-clamp").waitFor({ state: "visible" });
   assert.equal(await frame.locator("#ar-refresh-link").isVisible(), false, "Silent polling hides Refresh link");
@@ -217,6 +218,8 @@ try {
   const grantBtn = frame.locator("button[data-action='grant-network']");
   await grantBtn.waitFor({ state: "visible", timeout: 5_000 });
   assert.match(await grantBtn.innerText(), /arxiv\.org/);
+
+  assert.equal(await frame.locator("#ar-phase-pill").evaluate(el => el.getBoundingClientRect().right <= document.getElementById("ar-expand-btn").getBoundingClientRect().left), true);
 
   // Grant access inline -> renders GFM table directly
   await grantBtn.click();

@@ -421,6 +421,19 @@ def _resolve_window(
     }, True
 
 
+def _classified_week(coverage: Any) -> Optional[Dict[str, str]]:
+    """Resolve the half-open UTC interval for the last classified week."""
+    data = coverage.get("data") if isinstance(coverage, dict) else None
+    latest = data.get("latest_week") if isinstance(data, dict) else None
+    if latest is None:
+        return None
+    start = parse_timestamp(latest, "latest_week")
+    return {
+        "start_at": start.isoformat().replace("+00:00", "Z"),
+        "end_at": (start + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+    }
+
+
 def _bounded_list(values: Sequence[str], maximum: int, field: str) -> List[str]:
     """Reject an oversized or blank-containing list locally rather than trading a 422 round-trip."""
     items = [str(value).strip() for value in values]
@@ -793,7 +806,7 @@ async def get_category_breakdowns(
     signature_type: Literal["intent", "failure", "both"] = "both",
     filters: Optional[List[Dict[str, Any]]] = None,
     top_n_clusters: Optional[int] = None,
-    window_days: int = 7,
+    window_days: Optional[int] = None,
     include_status: Optional[bool] = None,
     include_volume: bool = False,
     bucket_seconds: int = 3600,
@@ -804,7 +817,7 @@ async def get_category_breakdowns(
     if top_n_clusters is not None and (isinstance(top_n_clusters, bool) or not 1 <= top_n_clusters <= 100):
         return _invalid_argument("top_n_clusters must be an integer between 1 and 100")
     try:
-        window, auto_window = _resolve_window(start_at, end_at, window_days=window_days)
+        window, auto_window = _resolve_window(start_at, end_at, window_days=7 if window_days is None else window_days)
         params: Dict[str, Any] = dict(window)
         serialized_filters = _serialize_insights_filters(filters)
         if serialized_filters is not None:
@@ -841,7 +854,8 @@ async def get_category_breakdowns(
 
     coverage_data: Optional[Dict[str, Any]] = None
     clustering_data: Any = None
-    if effective_include_status:
+    use_classified_week = auto_window and window_days is None
+    if effective_include_status or use_classified_week:
         cov_res, status_res = await asyncio.gather(
             fetch_agent_lens_json(
                 LATEST_WEEK_PATH,
@@ -864,26 +878,18 @@ async def get_category_breakdowns(
             coverage_data = cov_res["data"]
         if isinstance(status_res, dict):
             clustering_data = status_res.get("data")
-        # When start_at/end_at were omitted and latest_week precedes our default trailing window,
-        # anchor end_at to latest_week + 7 days so quiet projects return populated Insights automatically.
-        if auto_window and isinstance(coverage_data, dict) and isinstance(coverage_data.get("latest_week"), str):
+        if use_classified_week:
+            if isinstance(cov_res, ToolErrorJSON):
+                return cov_res
             try:
-                latest_dt = parse_timestamp(coverage_data["latest_week"], "latest_week")
-                window_start_dt = parse_timestamp(window["start_at"], "start_at")
-                if latest_dt + timedelta(days=7) <= window_start_dt:
-                    anchored_end = latest_dt + timedelta(days=7)
-                    anchored_start = anchored_end - timedelta(days=window_days)
-                    window = {
-                        "start_at": anchored_start.isoformat().replace("+00:00", "Z"),
-                        "end_at": anchored_end.isoformat().replace("+00:00", "Z"),
-                    }
-                    params["start_at"] = window["start_at"]
-                    params["end_at"] = window["end_at"]
-                    if volume_params is not None:
-                        volume_params["start_at"] = window["start_at"]
-                        volume_params["end_at"] = window["end_at"]
-            except ValueError:
-                pass
+                classified = _classified_week(cov_res)
+            except (TypeError, ValueError):
+                return _invalid_argument("Agent Lens returned an invalid coverage week")
+            if classified:
+                window = classified
+                params.update(window)
+                if volume_params is not None:
+                    volume_params.update(window)
 
     if signature_type in {"intent", "failure"}:
         tasks: List[Any] = [
@@ -1145,7 +1151,7 @@ async def list_category_example_turns(
     limit: int = 10,
     cursor: Optional[str] = None,
     per_topic_limit: Optional[int] = None,
-    window_days: int = 7,
+    window_days: Optional[int] = None,
 ) -> str:
     """Page or stratified-sample example turns for one intent or failure category."""
     if signature_type not in {"intent", "failure"}:
@@ -1167,7 +1173,19 @@ async def list_category_example_turns(
             return _invalid_argument("cursor cannot be combined with per_topic_limit stratified sampling")
 
     try:
-        resolved_win, _ = _resolve_window(start_at, end_at, window_days=window_days)
+        resolved_win, _ = _resolve_window(start_at, end_at, window_days=7 if window_days is None else window_days)
+        if start_at is None and window_days is None:
+            coverage = await fetch_agent_lens_json(
+                LATEST_WEEK_PATH,
+                tool_name="list_category_example_turns",
+                method="GET",
+                entity_name=entity_name,
+                project_name=project_name,
+                track_params={},
+            )
+            if isinstance(coverage, ToolErrorJSON):
+                return coverage
+            resolved_win = _classified_week(coverage) or resolved_win
         base_params: Dict[str, Any] = dict(resolved_win)
         validated_topics = _bounded_list(topic_ids, MAX_TOPIC_IDS, "topic_ids") if topic_ids else None
         serialized_filters = _serialize_insights_filters(filters)

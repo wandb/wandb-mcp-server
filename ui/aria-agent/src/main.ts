@@ -70,6 +70,9 @@ let state: AriaCardState = createInitialState();
 let pollTimer: number | null = null;
 let clockInterval: number | null = null;
 let actionBusy = false;
+let generation = 0;
+let disposed = false;
+const hydrated = new Set<string>();
 
 function showBanner(message: string, tone: "info" | "warning" | "error" = "info"): void {
   state = { ...state, bannerMessage: message, bannerTone: tone };
@@ -81,6 +84,18 @@ function clearPollTimer(): void {
     window.clearTimeout(pollTimer);
     pollTimer = null;
   }
+}
+
+function changeSelection(): number {
+  clearPollTimer();
+  state = { ...state, pollInFlight: false };
+  return ++generation;
+}
+
+async function navigate(tool: "aria_list_threads" | "aria_get_thread", args: Record<string, unknown>): Promise<void> {
+  const requested = changeSelection();
+  const env = await bridge.callAriaTool(tool, args);
+  if (!disposed && requested === generation) handleEnvelope(env, { immediateSync: true });
 }
 
 function closeMenu(restoreFocus = false): void {
@@ -151,6 +166,7 @@ async function pollSpecificTurnIds(turnIds: string[], manual = false): Promise<v
   state = { ...state, pollInFlight: true, ...(manual ? { pollFailed: false } : {}) };
   renderHeader();
 
+  const requestedGeneration = generation;
   const primary = turnIds[0]!;
   const rest = turnIds.slice(1, 16);
   const args: Record<string, unknown> = {
@@ -162,19 +178,21 @@ async function pollSpecificTurnIds(turnIds: string[], manual = false): Promise<v
   }
 
   const envelope = await bridge.callAriaTool("aria_get_turn", args);
+  if (disposed || generation !== requestedGeneration) return;
   state = { ...state, pollInFlight: false };
   handleEnvelope(envelope, { fromBackgroundPoll: !manual });
 }
 
 function scheduleNextPollOrHydration(): void {
   clearPollTimer();
-  if (!bridge.canCallServerTools() || state.pollInFlight) {
+  if (disposed || document.hidden || state.liveUpdatesPaused || !bridge.canCallServerTools() || state.pollInFlight) {
     return;
   }
 
-  const hydratable = getHydratableCompletedTurnIds(state);
+  const hydratable = getHydratableCompletedTurnIds(state).filter(id => !hydrated.has(id)).slice(0, 16);
   if (hydratable.length > 0) {
     pollTimer = window.setTimeout(() => {
+      hydratable.forEach(id => hydrated.add(id));
       void pollSpecificTurnIds(hydratable);
     }, 80);
     return;
@@ -208,6 +226,7 @@ async function sendContinuationMessage(
   turn: AriaTurnPayload,
   message: string,
   allowedDomains?: string[],
+  decision?: "grant" | "offline",
 ): Promise<void> {
   if (actionBusy || state.accessMode === "read-only") {
     return;
@@ -226,11 +245,14 @@ async function sendContinuationMessage(
     sendArgs.allowed_network_domains = allowedDomains;
   }
 
+  if (decision) sendArgs.permission_decision = decision;
+  const requestedGeneration = changeSelection();
   state = applyOptimisticSendInput(state, sendArgs, Date.now());
   renderAll();
 
   const envelope = await bridge.callAriaTool("aria_send_message", sendArgs);
   actionBusy = false;
+  if (disposed || generation !== requestedGeneration) return;
   handleEnvelope(envelope, { immediateSync: true });
 }
 
@@ -387,7 +409,7 @@ function renderHeader(): void {
   menuLiveBtn.textContent = state.liveUpdatesPaused
     ? "Resume live updates"
     : "Pause live updates";
-  menuForgeBtn.hidden = !targetForgeUrl;
+  menuForgeBtn.hidden = !targetForgeUrl || !bridge.canOpenLinks();
 
   const hasAnyMenuAction = !menuThreadsBtn.hidden || !menuLiveBtn.hidden || !menuForgeBtn.hidden;
   menuWrapEl.hidden = !hasAnyMenuAction;
@@ -466,6 +488,7 @@ function buildGateOrErrorNode(
             turn,
             `Outbound network access granted for ${domains.join(", ")}. Continue from the saved /workspace state without repeating completed work.`,
             domains,
+            "grant",
           );
         });
         actions.appendChild(grantBtn);
@@ -479,6 +502,7 @@ function buildGateOrErrorNode(
         void sendContinuationMessage(
           turn,
           "Complete the analysis offline using existing /workspace files and W&B APIs without repeating completed work.",
+          undefined, "offline",
         );
       });
       actions.appendChild(offlineBtn);
@@ -1003,12 +1027,14 @@ function renderRunListView(nowMs: number): void {
     headBtn.appendChild(right);
 
     headBtn.addEventListener("click", () => {
+      changeSelection();
       state = {
         ...state,
         selectedSessionId: session.sessionId,
         expandedBatchSessionId: isExpanded ? null : session.sessionId,
       };
       renderAll();
+      scheduleNextPollOrHydration();
     });
     row.appendChild(headBtn);
 
@@ -1116,9 +1142,7 @@ function renderThreadListView(): void {
       if (!bridge.canCallServerTools()) {
         return;
       }
-      void bridge
-        .callAriaTool("aria_get_thread", { thread_id: th.thread_id, limit: 20 })
-        .then((env) => handleEnvelope(env, { immediateSync: true }));
+      void navigate("aria_get_thread", { thread_id: th.thread_id, limit: 20 });
     });
 
     threadListRowsEl.appendChild(btn);
@@ -1197,11 +1221,13 @@ const bridge = new AriaHostBridge({
       return;
     }
     if (typeof args.message === "string" && args.message.trim()) {
+      changeSelection();
       state = applyOptimisticSendInput(state, args, Date.now());
       renderAll();
     }
   },
   onToolEnvelope(envelope) {
+    changeSelection();
     handleEnvelope(envelope, { immediateSync: true });
   },
   onHostContext(displayMode, availableDisplayModes) {
@@ -1213,6 +1239,9 @@ const bridge = new AriaHostBridge({
     renderAll();
   },
   onTeardown() {
+    disposed = true;
+    generation++;
+    hydrated.clear();
     clearPollTimer();
     if (clockInterval !== null) {
       window.clearInterval(clockInterval);
@@ -1221,8 +1250,14 @@ const bridge = new AriaHostBridge({
   },
 });
 
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearPollTimer();
+  else scheduleNextPollOrHydration();
+});
+
 // Header & menu controls
 backBtn.addEventListener("click", () => {
+  changeSelection();
   if (state.view === "threadList" && state.previousView) {
     state = { ...state, view: state.previousView };
     renderAll();
@@ -1278,9 +1313,7 @@ menuThreadsBtn.addEventListener("click", () => {
   if (active?.scope.project) {
     args.project = active.scope.project;
   }
-  void bridge
-    .callAriaTool("aria_list_threads", args)
-    .then((env) => handleEnvelope(env, { immediateSync: true }));
+  void navigate("aria_list_threads", args);
 });
 
 menuLiveBtn.addEventListener("click", () => {

@@ -179,6 +179,29 @@ def test_render_agent_lens_insights_partial_cluster_404_degrades_gracefully():
     assert len(sc["warnings"]) == 3
 
 
+def test_missing_breakdown_has_no_zero_and_implicit_window_uses_classified_week():
+    responses = [
+        _ok({"latest_week": "2026-11-02"}),
+        _ok([]),
+        _FakeResponse({}, status_code=503),
+        _ok({"turn_count": 25, "categories": []}),
+        _ok([]),
+        _ok([]),
+    ]
+    with _mocked(responses) as session:
+        result = asyncio.run(agent_lens_insights_app.render_agent_lens_insights(ENTITY, PROJECT, agent_name="worker"))
+    structured = result.structuredContent
+    text = json.loads(result.content[0].text)
+    assert structured["window"]["startAt"] == "2026-11-02T00:00:00Z"
+    assert structured["window"]["endAt"] == "2026-11-09T00:00:00Z"
+    assert structured["availability"]["failure"] is text["availability"]["failure"] is False
+    assert structured["failure"]["failingTurnCount"] is text["failure"]["failing_turn_count"] is None
+    assert structured["intent"]["turnCount"] == 25
+    for call in session.calls[2:]:
+        assert call["params"]["start_at"] == structured["window"]["startAt"]
+        assert "worker" in call["params"]["filters"]
+
+
 def test_render_agent_lens_insights_rejects_invalid_arguments_and_propagates_forbidden():
     with _mocked(_ok({})) as session:
         bad_days = asyncio.run(agent_lens_insights_app.render_agent_lens_insights(ENTITY, PROJECT, window_days=5))

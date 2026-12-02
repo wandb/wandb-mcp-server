@@ -185,6 +185,7 @@ async function loadInitialConversationTags(): Promise<void> {
     project_name: payload.projectName,
     conversation_ids: [payload.conversationId],
   });
+  if (payload !== state.payload) return;
   if (outcome.ok) {
     dispatch({ type: "tagsLoaded", tags: parseConversationTags(outcome.data) }, false);
   }
@@ -212,6 +213,7 @@ async function loadInitialAgentFailures(): Promise<void> {
     project_name: payload.projectName,
     trace_ids: traceIds.slice(0, 20),
   });
+  if (payload !== state.payload) return;
   if (outcome.ok) {
     const failures = parseFailureAttributions(outcome.data);
     dispatch({ type: "failuresLoaded", failures }, false, false);
@@ -256,6 +258,7 @@ async function ensureSpanWaterfallLoaded(): Promise<void> {
     sort_direction: "asc",
     limit: 200,
   });
+  if (payload !== state.payload) return;
   if (!outcome.ok) {
     dispatch({ type: "spansFailed", message: outcome.message }, false);
     return;
@@ -266,7 +269,12 @@ async function ensureSpanWaterfallLoaded(): Promise<void> {
 function focusFailureAndEvidenceSpan(finding: AgentFailureFinding, spanId?: string | null): void {
   dispatch({ type: "focusFailure", failureId: finding.failureId, spanId }, true, true);
   if ((spanId ?? finding.evidenceSpanIds[0]) && (state.payload?.conversationId || state.payload?.traceId)) {
-    void ensureSpanWaterfallLoaded();
+    const evidenceId = spanId ?? finding.evidenceSpanIds[0];
+    void ensureSpanWaterfallLoaded().then(() => {
+      if (state.selectedSpanId === evidenceId) {
+        spansListEl.querySelector<HTMLElement>(`[data-span-id="${CSS.escape(evidenceId!)}"]`)?.focus();
+      }
+    });
   }
 }
 
@@ -289,6 +297,7 @@ async function submitReaction(turn: NormalizedTurn, emoji: "👍" | "👎"): Pro
     trace_id: traceId,
     emoji,
   });
+  if (payload !== state.payload) return;
   if (!outcome.ok) {
     dispatch({ type: "banner", kind: "error", message: outcome.message }, false);
     return;
@@ -336,6 +345,7 @@ async function submitNote(turn: NormalizedTurn, rawNote: string): Promise<void> 
     trace_id: traceId,
     note,
   });
+  if (payload !== state.payload) return;
   if (!outcome.ok) {
     dispatch({ type: "banner", kind: "error", message: outcome.message }, false);
     return;
@@ -375,6 +385,7 @@ async function openTagPopoverAndLoadCatalog(): Promise<void> {
     entity_name: payload.entityName,
     project_name: payload.projectName,
   });
+  if (payload !== state.payload) return;
   if (outcome.ok) {
     dispatch({ type: "tagCatalogLoaded", catalog: parseTagCatalog(outcome.data) }, false);
   }
@@ -409,6 +420,7 @@ async function assignConversationTag(opts: { tagId?: string; slug?: string }): P
     args.name = slug;
   }
   const outcome = await bridge.invokeJsonTool("manage_agent_lens_tags_tool", args);
+  if (payload !== state.payload) return;
   if (!outcome.ok) {
     dispatch({ type: "banner", kind: "error", message: outcome.message }, false);
     return;
@@ -445,6 +457,7 @@ async function removeConversationTag(tagId: string, traceId: string | null): Pro
     trace_id: resolvedTrace,
     tag_id: tagId,
   });
+  if (payload !== state.payload) return;
   if (!outcome.ok) {
     dispatch({ type: "banner", kind: "error", message: outcome.message }, false);
     return;
@@ -994,7 +1007,10 @@ function renderSpanDrawer(span: SpanWaterfallNode | null): void {
   closeBtn.className = "ac-mini-btn";
   closeBtn.textContent = "✕";
   closeBtn.ariaLabel = "Close span details";
-  closeBtn.addEventListener("click", () => dispatch({ type: "selectSpan", spanId: null }, false));
+  closeBtn.addEventListener("click", () => {
+    dispatch({ type: "selectSpan", spanId: null }, false);
+    spansListEl.querySelector<HTMLElement>(`[data-span-id="${CSS.escape(span.spanId)}"]`)?.focus();
+  });
   head.append(headLeft, closeBtn);
   spanDrawerEl.appendChild(head);
 
@@ -1103,17 +1119,22 @@ function renderSpansView(): void {
     const row = document.createElement("div");
     row.className = "ac-wf-row";
     row.dataset.selected = state.selectedSpanId === span.spanId ? "true" : "false";
+    row.dataset.spanId = span.spanId;
     row.dataset.evidence = isEvidence ? "true" : "false";
     row.dataset.depth = String(span.depth);
     row.tabIndex = 0;
-    row.addEventListener("click", () => dispatch({ type: "selectSpan", spanId: span.spanId }, true, true));
+    const openSpan = () => {
+      dispatch({ type: "selectSpan", spanId: span.spanId }, true, true);
+      spanDrawerEl.querySelector<HTMLButtonElement>("button")?.focus();
+    };
+    row.addEventListener("click", openSpan);
     row.addEventListener("keydown", (ev) => {
       if (ev.target !== ev.currentTarget) {
         return;
       }
       if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
-        dispatch({ type: "selectSpan", spanId: span.spanId }, true, true);
+        openSpan();
       }
     });
 
@@ -1327,7 +1348,7 @@ function render(): void {
     tagsRowEl.hidden = true;
   }
 
-  openForgeBtn.hidden = false;
+  openForgeBtn.hidden = !bridge.canOpenLinks();
   toolbarEl.hidden = false;
 
   tabConvBtn.setAttribute("aria-selected", state.activeTab === "conversation" ? "true" : "false");
