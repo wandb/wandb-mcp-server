@@ -343,6 +343,20 @@ def history_retry_arguments(
     return args
 
 
+def history_validation_retry(
+    field: str | None, samples: int, min_step: int | None, max_step: int | None, stream: str
+) -> dict[str, Any]:
+    """Field overrides only: validation errors never echo private identifiers or metric names."""
+    if field not in {"keys", "samples", "min_step", "max_step", "stream", "target_x", "tolerance"}:
+        return {}
+    bounded = history_retry_arguments("", "", "", [], samples, min_step, max_step, stream)
+    overrides = {key: bounded.get(key) for key in ("samples", "stream", "min_step", "max_step")}
+    overrides.update(target_x=None, tolerance=None)
+    if field == "keys":
+        overrides["keys"] = ["_timestamp" if stream == "system" else "_step"]
+    return {"retry_overrides": overrides}
+
+
 def get_run_history(
     entity_name: str,
     project_name: str,
