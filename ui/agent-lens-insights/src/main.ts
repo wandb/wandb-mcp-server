@@ -104,7 +104,7 @@ function makeAlertSquareSvg(): SVGSVGElement {
 
 function formatPct(share: number | null | undefined): string {
   if (share === null || share === undefined || !Number.isFinite(share)) {
-    return "0%";
+    return "—";
   }
   const pct = share * 100;
   if (pct > 0 && pct < 1) {
@@ -114,16 +114,14 @@ function formatPct(share: number | null | undefined): string {
 }
 
 function formatDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) {
-    return "0ms";
-  }
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
+  if (ms <= 0) return "0ms";
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
 }
 
 function formatUsd(cost: number | null | undefined): string {
-  if (cost === null || cost === undefined || !Number.isFinite(cost) || cost <= 0) {
-    return "$0.000";
-  }
+  if (cost === null || cost === undefined || !Number.isFinite(cost)) return "—";
+  if (cost <= 0) return "$0.000";
   return cost >= 0.01 ? `$${cost.toFixed(3)}` : `$${cost.toFixed(4)}`;
 }
 
@@ -153,7 +151,7 @@ const bridge = new InsightsHostBridge({
 
 function dispatch(action: InsightsAction, syncContext = false, immediateContext = false): void {
   if (action.type === "loaded" || action.type === "toolInput" || action.type === "windowUpdateStarted") scopeVersion++;
-  if (["loaded", "toolInput", "windowUpdateStarted", "setTab", "closeDrawer", "selectTurn", "toggleCategory", "toggleCluster"].includes(action.type)) drawerRequest++;
+  if (["loaded", "toolInput", "windowUpdateStarted", "setTab", "closeDrawer", "selectTurn", "toggleCategory", "toggleClusterExamples"].includes(action.type)) drawerRequest++;
   state = reduceInsightsState(state, action);
   render();
   if (syncContext) {
@@ -247,13 +245,15 @@ async function ensureExamplesLoaded(opts: {
     entity_name: payload.entityName,
     project_name: payload.projectName,
     signature_type: opts.signatureType,
-    category_id: opts.categoryId,
     start_at: payload.window.startAt,
     end_at: payload.window.endAt,
     limit: 6,
   };
   if (opts.topicId) {
     args.topic_ids = [opts.topicId];
+  }
+  if (payload[opts.signatureType].breakdownFormat !== "clusters") {
+    args.category_id = opts.categoryId;
   }
   if (payload.window.agentName) {
     args.filters = [{ field: "agent_name", values: [payload.window.agentName] }];
@@ -389,8 +389,8 @@ function renderSeverityPill(severity: string | null): HTMLElement | null {
 
 function renderImpactSummary(
   impact: {
-    count: number;
-    share: number;
+    count: number | null;
+    share: number | null;
     conversationCount: number | null;
     failedCount: number | null;
     frustratedCount: number | null;
@@ -413,19 +413,19 @@ function renderImpactSummary(
   grid.className = "ali-impact-grid";
 
   const metrics: Array<[string, string]> = [
-    ["Turns", impact.count.toLocaleString("en-US")],
+    ["Turns", impact.count?.toLocaleString("en-US") ?? "—"],
     [
       "Conversations",
       impact.conversationCount !== null ? impact.conversationCount.toLocaleString("en-US") : "—",
     ],
-    ["Share of turns", formatPct(impact.share)],
+    ["Share of turns", impact.share === null ? "—" : formatPct(impact.share)],
     [
       "Frustrated turns",
       impact.frustrationRate !== null
         ? formatPct(impact.frustrationRate)
-        : impact.frustratedCount !== null && impact.count > 0
+        : impact.frustratedCount !== null && impact.count !== null && impact.count > 0
           ? formatPct(impact.frustratedCount / impact.count)
-          : "0%",
+          : "—",
     ],
   ];
   if (kind === "intent") {
@@ -433,9 +433,9 @@ function renderImpactSummary(
       "Failed turns",
       impact.failureRate !== null
         ? formatPct(impact.failureRate)
-        : impact.failedCount !== null && impact.count > 0
+        : impact.failedCount !== null && impact.count !== null && impact.count > 0
           ? formatPct(impact.failedCount / impact.count)
-          : "0%",
+          : "—",
     ]);
   }
   metrics.push(
@@ -773,7 +773,7 @@ function renderNavigatorCategory(cat: InsightsCategory, kind: "failure" | "inten
 
   const share = document.createElement("span");
   share.className = "ali-bar-metrics";
-  share.textContent = `(${formatPct(cat.share)} of turns)`;
+  share.textContent = cat.share === null ? `${cat.clusterBreakdowns.length} clusters` : `(${formatPct(cat.share)} of turns)`;
 
   labelWrap.append(label, share);
 
@@ -869,7 +869,9 @@ function renderDetailPane(categories: InsightsCategory[], kind: "failure" | "int
       activeCluster.description ??
       `${activeCategory.label} · ${activeCluster.count.toLocaleString("en-US")} turns (${formatPct(activeCluster.share)} of all turns)`;
   } else {
-    subDesc.textContent = `${activeCategory.count.toLocaleString("en-US")} turns · ${formatPct(activeCategory.share)} of all turns${activeCategory.clusterBreakdowns.length > 0 ? ` across ${activeCategory.clusterBreakdowns.length} clusters` : ""}`;
+    subDesc.textContent = activeCategory.count === null || activeCategory.share === null
+      ? `${activeCategory.clusterBreakdowns.length} clusters have this primary category.`
+      : `${activeCategory.count.toLocaleString("en-US")} turns · ${formatPct(activeCategory.share)} of all turns${activeCategory.clusterBreakdowns.length > 0 ? ` across ${activeCategory.clusterBreakdowns.length} clusters` : ""}`;
   }
   titleWrap.appendChild(subDesc);
 
@@ -887,7 +889,9 @@ function renderDetailPane(categories: InsightsCategory[], kind: "failure" | "int
   header.append(titleWrap, actions);
   detailPaneEl.appendChild(header);
 
-  detailPaneEl.appendChild(renderImpactSummary(activeCluster ?? activeCategory, kind));
+  if (activeCluster || activeCategory.count !== null) {
+    detailPaneEl.appendChild(renderImpactSummary(activeCluster ?? activeCategory, kind));
+  }
 
   if (activeCluster) {
     const examplesKey = `cluster:${kind}:${activeCategory.categoryId}:${activeCluster.id}`;
@@ -1011,6 +1015,23 @@ function renderDrawer(): void {
       .join(" • ");
     box.appendChild(tHead);
 
+    const selection = state.selectedContext;
+    if (turn.traceId === selection?.traceId && selection.evidenceSpanIds.length > 1) {
+      const label = document.createElement("label");
+      label.textContent = "Cited span ";
+      const picker = document.createElement("select");
+      picker.id = "ali-cited-span";
+      for (const spanId of selection.evidenceSpanIds) {
+        picker.add(new Option(spanId, spanId, false, spanId === selection.selectedEvidenceSpanId));
+      }
+      picker.addEventListener("change", () => {
+        dispatch({ type: "selectEvidence", spanId: picker.value }, true, true);
+        document.getElementById("ali-cited-span")?.focus({ preventScroll: true });
+      });
+      label.appendChild(picker);
+      box.appendChild(label);
+    }
+
     if (turn.errorMessage) {
       const errP = document.createElement("div");
       errP.className = "ali-drawer-error";
@@ -1127,10 +1148,8 @@ function render(): void {
   }
 
   const totalTurns = payload.failure.turnCount ?? payload.intent.turnCount;
-  const failingTurns =
-    payload.failure.failingTurnCount ??
-    payload.failure.categories.reduce((acc, c) => acc + c.count, 0);
-  const failingShare = totalTurns && totalTurns > 0 ? failingTurns / totalTurns : 0;
+  const failingTurns = payload.failure.failingTurnCount;
+  const failingShare = failingTurns !== null && totalTurns && totalTurns > 0 ? failingTurns / totalTurns : 0;
 
   kpiStripEl.hidden = false;
   kpiStripEl.replaceChildren();
@@ -1138,7 +1157,7 @@ function render(): void {
   appendMetaItem(
     kpiStripEl,
     "Failing turns",
-    payload.availability?.failure === false ? "Unavailable" : `${failingTurns.toLocaleString("en-US")} (${formatPct(failingShare)})`,
+    payload.availability?.failure === false || failingTurns === null ? "Unavailable" : `${failingTurns.toLocaleString("en-US")} (${formatPct(failingShare)})`,
   );
   appendMetaItem(kpiStripEl, "Window", payload.window.source === "unclassified"
     ? "Awaiting first classification"
@@ -1195,6 +1214,7 @@ function render(): void {
     emptyEl.textContent = payload.window.source === "unclassified"
       ? "No classified week is available for this project."
       : payload.availability?.[state.activeTab] === false ? "This breakdown is unavailable."
+      : payload[state.activeTab].breakdownFormat === "clusters" && totalTurns !== 0 ? "No classified clusters in this time window."
       : state.activeTab === "failure"
         ? "No agent failures recorded in this time window."
         : "No classified user intents recorded in this time window.";

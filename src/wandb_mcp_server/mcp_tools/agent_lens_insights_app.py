@@ -21,7 +21,7 @@ from wandb_mcp_server.mcp_tools.agent_lens import (
     FAILURE_ATTRIBUTIONS_PATH,
     LATEST_WEEK_PATH,
     _bounded_list,
-    _classified_week,
+    resolve_classified_week,
     _breakdowns_path,
     _serialize_insights_filters,
     _validated_window,
@@ -235,6 +235,8 @@ def _normalize_signature_section(
     bd_data = breakdown_res.get("data") if isinstance(breakdown_res, dict) else None
     if not isinstance(bd_data, dict):
         bd_data = {}
+    if bd_data.get("breakdown_format") == "clusters":
+        return _cluster_report_section(signature_type, bd_data, top_n_clusters)
     turn_count = _safe_int(bd_data.get("turn_count"), 0)
     raw_categories = bd_data.get("categories") if isinstance(bd_data.get("categories"), list) else []
 
@@ -417,6 +419,66 @@ def _normalize_signature_section(
     }
 
 
+def _cluster_report_section(kind: str, data: Dict[str, Any], limit: int) -> Dict[str, Any]:
+    """Group real clusters by their primary label for navigation. Clusters can overlap."""
+    total = data["turn_count"]
+    clusters = []
+    category_groups: dict[str, dict] = {}
+    for row in sorted(data["clusters"], key=lambda row: row["count"], reverse=True)[:limit]:
+        count = row["count"]
+        if count == 0:
+            continue
+        category = row.get("primary_category") or "uncategorized"
+        label = label_for_category(kind, category)
+        unknown = dict.fromkeys(
+            (
+                "count",
+                "share",
+                "conversationCount",
+                "failedCount",
+                "frustratedCount",
+                "failureRate",
+                "frustrationRate",
+                "averageLatencyMs",
+                "averageCostPerTurnUsd",
+            )
+        )
+        group = category_groups.setdefault(
+            category,
+            {
+                "categoryId": category,
+                "label": label,
+                **unknown,
+                "clusterBreakdowns": [],
+            },
+        )
+        failed = row.get("failed_count")
+        cluster = {
+            **unknown,
+            "id": row["id"],
+            "title": row.get("title") or row.get("label") or row["id"],
+            "label": row.get("label"),
+            "description": sanitize_sensitive_text(row.get("description") or "", max_chars=480) or None,
+            "count": count,
+            "share": round(count / total, 4),
+            "conversationCount": row.get("conversation_count"),
+            "failedCount": failed,
+            "failureRate": round(failed / count, 4) if type(failed) is int else None,
+            "severity": _normalize_severity(row.get("median_severity")) if kind == "failure" else None,
+            "averageLatencyMs": row.get("average_latency_ms"),
+            "averageCostPerTurnUsd": row.get("average_cost_per_turn_usd"),
+        }
+        group["clusterBreakdowns"].append(cluster)
+        clusters.append({**cluster, "categoryId": category, "categoryLabel": label})
+    return {
+        "turnCount": total,
+        "failingTurnCount": 0 if kind == "failure" and total == 0 else None,
+        "categories": list(category_groups.values()),
+        "clusters": clusters,
+        "breakdownFormat": "clusters",
+    }
+
+
 def _normalize_failure_attributions(raw_res: Any) -> List[Dict[str, Any]]:
     """Map `/insights/failure-attributions/query` `TurnFailureAttribution` rows."""
     data = raw_res.get("data") if isinstance(raw_res, dict) else None
@@ -575,26 +637,33 @@ async def render_agent_lens_insights(
         track_params=track_base,
     )
     latest_window = start_at is None and window_days is None
+    clustering_call = _fetch_section(
+        CLUSTERING_STATUS_PATH,
+        tool_name=INSIGHTS_TOOL_NAME,
+        method="GET",
+        entity_name=entity,
+        project_name=project,
+        track_params=track_base,
+    )
     if latest_window:
-        coverage_res = await coverage_call
+        coverage_res, clustering_res = await asyncio.gather(coverage_call, clustering_call)
         if isinstance(coverage_res, ToolErrorJSON):
             return _error_from_tool_json(coverage_res)
         try:
-            classified = _classified_week(coverage_res)
+            classified = await resolve_classified_week(
+                coverage_res,
+                clustering_res,
+                tool_name=INSIGHTS_TOOL_NAME,
+                entity_name=entity,
+                project_name=project,
+                track_params=track_base,
+            )
         except (TypeError, ValueError):
             return _error_result("agent_lens_invalid_response", "Invalid latest classified week")
         if classified:
             window_params = classified
             breakdown_params.update(classified)
     tasks: List[Any] = [
-        _fetch_section(
-            CLUSTERING_STATUS_PATH,
-            tool_name=INSIGHTS_TOOL_NAME,
-            method="GET",
-            entity_name=entity,
-            project_name=project,
-            track_params=track_base,
-        ),
         _fetch_section(
             _breakdowns_path("failure"),
             tool_name=INSIGHTS_TOOL_NAME,
@@ -646,9 +715,9 @@ async def render_agent_lens_insights(
         )
 
     if latest_window:
-        results = [coverage_res, *await asyncio.gather(*tasks)]
+        results = [coverage_res, clustering_res, *await asyncio.gather(*tasks)]
     else:
-        results = list(await asyncio.gather(coverage_call, *tasks))
+        results = list(await asyncio.gather(coverage_call, clustering_call, *tasks))
     for index, name in (
         (1, "Clustering status"),
         (4, "Failure clusters"),
@@ -672,7 +741,7 @@ async def render_agent_lens_insights(
             not isinstance(data, dict)
             or type(data.get("turn_count")) is not int
             or data["turn_count"] < 0
-            or not isinstance(data.get("categories"), list)
+            or (not isinstance(data.get("categories"), list) and data.get("breakdown_format") != "clusters")
         ):
             results[index] = tool_error_json(
                 structured_error("agent_lens_invalid_response", "Breakdown data unavailable.")
@@ -688,7 +757,11 @@ async def render_agent_lens_insights(
                 return _error_from_tool_json(sub_res)
 
     if isinstance(failure_bd_res, ToolErrorJSON) and isinstance(intent_bd_res, ToolErrorJSON):
-        return _error_from_tool_json(failure_bd_res)
+        if not all(
+            _decode_warning("Breakdowns", r)[0] == "agent_lens_filter_unavailable"
+            for r in (failure_bd_res, intent_bd_res)
+        ):
+            return _error_from_tool_json(failure_bd_res)
 
     warnings: List[str] = []
     for label, sub_res in (
@@ -742,6 +815,17 @@ async def render_agent_lens_insights(
     }
     if attributions_res is not None:
         availability["failureAttributions"] = not isinstance(attributions_res, ToolErrorJSON)
+    for key, section, breakdown in (
+        ("failure", failure_section, failure_bd_res),
+        ("intent", intent_section, intent_bd_res),
+    ):
+        if section.get("breakdownFormat") == "clusters":
+            availability[key + "Clusters"] = True
+        elif (
+            isinstance(breakdown, ToolErrorJSON)
+            and _decode_warning(key, breakdown)[0] == "agent_lens_filter_unavailable"
+        ):
+            availability[key + "Clusters"] = False
     if latest_window and coverage["latestWeek"] is None:
         for key in ("failure", "intent", "failureClusters", "intentClusters"):
             availability[key] = False
@@ -781,6 +865,7 @@ async def render_agent_lens_insights(
         "coverage": coverage,
         "clustering_status": clustering_status,
         "failure": {
+            "breakdown_format": failure_section.get("breakdownFormat", "categories"),
             "turn_count": failure_section["turnCount"],
             "failing_turn_count": failure_section["failingTurnCount"],
             "categories": [
@@ -810,6 +895,7 @@ async def render_agent_lens_insights(
             ],
         },
         "intent": {
+            "breakdown_format": intent_section.get("breakdownFormat", "categories"),
             "turn_count": intent_section["turnCount"],
             "categories": [
                 {
