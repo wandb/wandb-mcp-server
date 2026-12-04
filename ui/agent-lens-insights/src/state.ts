@@ -391,6 +391,14 @@ export function reduceInsightsState(state: InsightsState, action: InsightsAction
   }
 }
 
+function currentEvidenceSpan(selection: SelectedInsightsContext | null): string | null {
+  if (!selection) return null;
+  const { evidenceSpanIds, selectedEvidenceSpanId } = selection;
+  return selectedEvidenceSpanId && evidenceSpanIds.includes(selectedEvidenceSpanId)
+    ? selectedEvidenceSpanId
+    : evidenceSpanIds[0] ?? null;
+}
+
 export function buildActiveForgeLink(state: InsightsState): string | null {
   const payload = state.payload;
   if (!payload) {
@@ -404,7 +412,7 @@ export function buildActiveForgeLink(state: InsightsState): string | null {
       project: payload.projectName,
       conversationId: sel.conversationId,
       traceId: sel.traceId,
-      spanId: sel.selectedEvidenceSpanId,
+      spanId: currentEvidenceSpan(sel),
     });
   }
   if (sel?.categoryId) {
@@ -514,7 +522,7 @@ export function buildInsightsModelContext(state: InsightsState): ModelContextPay
     failure_id: sel?.failureId ?? null,
     selected_failure: selectedFailure,
     failure_evidence_span_ids: sel?.evidenceSpanIds ?? [],
-    selected_evidence_span_id: sel?.selectedEvidenceSpanId ?? null,
+    selected_evidence_span_id: currentEvidenceSpan(sel),
     failure_summary: sel?.failureSummary ?? null,
     active_tab: state.activeTab,
     display_mode: state.displayMode,
