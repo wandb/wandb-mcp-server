@@ -41,6 +41,7 @@ export interface SelectedInsightsContext {
   failureId: string | null;
   failureSummary: string | null;
   evidenceSpanIds: string[];
+  selectedEvidenceSpanId: string | null;
   exampleCacheKey: string | null;
 }
 
@@ -99,6 +100,7 @@ export type InsightsAction =
       examplesKey: string;
       turn: ExampleTurnItem;
     }
+  | { type: "selectEvidence"; spanId: string }
   | { type: "drawerLoading" }
   | { type: "drawerLoaded"; data: EmbeddedConversationData }
   | { type: "drawerFailed"; message: string }
@@ -154,6 +156,7 @@ function buildContextFromCategoryOrCluster(
       failureId: null,
       failureSummary: cluster.description ?? cluster.label ?? cluster.title,
       evidenceSpanIds: [],
+      selectedEvidenceSpanId: null,
       exampleCacheKey,
     };
   }
@@ -172,6 +175,7 @@ function buildContextFromCategoryOrCluster(
     failureId: null,
     failureSummary: null,
     evidenceSpanIds: [],
+    selectedEvidenceSpanId: null,
     exampleCacheKey,
   };
 }
@@ -325,8 +329,15 @@ export function reduceInsightsState(state: InsightsState, action: InsightsAction
           severity: action.turn.failureSeverity ?? action.cluster?.severity ?? null,
           failureSummary: action.turn.failureReason,
           evidenceSpanIds: action.turn.failureEvidenceSpanIds,
+          selectedEvidenceSpanId: action.turn.failureEvidenceSpanIds[0] ?? null,
         },
       };
+
+    case "selectEvidence": {
+      const selection = state.selectedContext;
+      if (!selection?.evidenceSpanIds.includes(action.spanId)) return state;
+      return { ...state, selectedContext: { ...selection, selectedEvidenceSpanId: action.spanId } };
+    }
 
     case "drawerLoading":
       return {
@@ -380,6 +391,14 @@ export function reduceInsightsState(state: InsightsState, action: InsightsAction
   }
 }
 
+function currentEvidenceSpan(selection: SelectedInsightsContext | null): string | null {
+  if (!selection) return null;
+  const { evidenceSpanIds, selectedEvidenceSpanId } = selection;
+  return selectedEvidenceSpanId && evidenceSpanIds.includes(selectedEvidenceSpanId)
+    ? selectedEvidenceSpanId
+    : evidenceSpanIds[0] ?? null;
+}
+
 export function buildActiveForgeLink(state: InsightsState): string | null {
   const payload = state.payload;
   if (!payload) {
@@ -393,7 +412,7 @@ export function buildActiveForgeLink(state: InsightsState): string | null {
       project: payload.projectName,
       conversationId: sel.conversationId,
       traceId: sel.traceId,
-      spanId: sel.evidenceSpanIds[0],
+      spanId: currentEvidenceSpan(sel),
     });
   }
   if (sel?.categoryId) {
@@ -439,7 +458,9 @@ export function buildSelectionMarkdownBrief(state: InsightsState): string | null
   if (sel.signatureType === "intent") {
     return [
       `# ${sel.clusterLabel ?? sel.categoryLabel}`,
-      `Agent Lens grouped ${(sel.count ?? 0).toLocaleString("en-US")} user intent turns in ${payload.entityName}/${payload.projectName}.`,
+      sel.count === null
+        ? `The distinct turn count for this category is unavailable in ${payload.entityName}/${payload.projectName}.`
+        : `Agent Lens grouped ${sel.count.toLocaleString("en-US")} user intent turns in ${payload.entityName}/${payload.projectName}.`,
       `View similar intents online at ${selectionUrl}`,
     ].join("\n\n");
   }
@@ -501,6 +522,7 @@ export function buildInsightsModelContext(state: InsightsState): ModelContextPay
     failure_id: sel?.failureId ?? null,
     selected_failure: selectedFailure,
     failure_evidence_span_ids: sel?.evidenceSpanIds ?? [],
+    selected_evidence_span_id: currentEvidenceSpan(sel),
     failure_summary: sel?.failureSummary ?? null,
     active_tab: state.activeTab,
     display_mode: state.displayMode,

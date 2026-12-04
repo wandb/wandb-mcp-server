@@ -65,6 +65,8 @@ When the corresponding tools are advertised, try:
 - "Run my app, check instrumentation for the latest conversation, fix the first must-fix issue, and repeat until it is clean."
 
 Open recorded conversations at `https://forge.coreweave.com/agent-lens/<entity>/<project>`.
+On installations that provide cluster-only Insights, the App shows measured cluster counts and
+opens their cited example turns. Unavailable category totals are labeled in the App and text result.
 Connecting MCP does not install a tracing plugin or enable automatic capture of
 the coding agent's own sessions.
 

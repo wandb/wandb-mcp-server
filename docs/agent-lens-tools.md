@@ -54,9 +54,9 @@ endpoints route through `/api/*` on the same origin.
 
 | Tool | Access | Endpoint |
 |---|---|---|
-| `render_agent_lens_insights_tool` | `read` | Parallel gather across `latest-week`, `clustering-status`, `{failure,intent}/breakdowns`, `clusters`, and optional `failure-attributions/query` (`ui://wandb/agent-lens-insights.html` MCP App) |
-| `get_agent_lens_category_breakdowns_tool` | `read` | `GET /api/insights/{type}/breakdowns` (+ optional `/api/insights/latest-week`, `/api/insights/clustering-status`, `/api/insights/{type}/volume`) |
-| `list_agent_lens_category_example_turns_tool` | `read` | `GET /api/insights/{type}/categories/{id}/example-turns` |
+| `render_agent_lens_insights_tool` | `read` | Coverage, clustering status, failure and intent breakdowns through the supported category or cluster API, clusters and optional failure attributions (`ui://wandb/agent-lens-insights.html`) |
+| `get_agent_lens_category_breakdowns_tool` | `read` | Category breakdowns where available, or `GET /api/insights/{type}/cluster-breakdowns`. Optional volume uses the corresponding read-only volume API. |
+| `list_agent_lens_category_example_turns_tool` | `read` | Category example turns, or `GET /api/insights/{type}/clusters/{id}/example-turns` when `topic_ids` are supplied without a category. |
 | `get_agent_lens_failure_attributions_tool` | `read` | `POST /api/insights/failure-attributions/query` |
 | `list_agent_lens_tags_tool` | `read` | `GET /api/v1/tags` / `GET /api/v1/tags/{id}` (+ optional `POST /api/conversation-tags/distribution`) |
 | `get_agent_lens_conversation_tags_tool` | `read` | `POST /api/conversation-tags/query` |
