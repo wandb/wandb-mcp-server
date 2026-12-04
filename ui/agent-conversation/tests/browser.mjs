@@ -220,21 +220,20 @@ async function main() {
             };
           }
           if (name === "get_agent_lens_failure_attributions_tool") {
+            const text = JSON.stringify({ data: [fixture.failure_attributions.data[0]] });
             return {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    data: [fixture.failure_attributions.data[0]],
-                  }),
-                },
-              ],
+              content: [{ type: "text", text }],
+              structuredContent: { result: text },
             };
           }
-          if (
-            name === "query_weave_agent_spans_tool" ||
-            name === "get_weave_agent_conversation_spans_tool"
-          ) {
+          if (name === "query_weave_agent_spans_tool") {
+            const spans = fixture.weave_conversation_spans.conversations[0].spans.map(
+              ({ name, parent_id, ...span }) => ({ ...span, span_name: name, parent_span_id: parent_id ?? null }),
+            );
+            const text = JSON.stringify({ spans, groups: [], total_count: spans.length });
+            return { content: [{ type: "text", text }], structuredContent: { result: text } };
+          }
+          if (name === "get_weave_agent_conversation_spans_tool") {
             return {
               content: [{ type: "text", text: JSON.stringify(fixture.weave_conversation_spans) }],
             };
@@ -374,6 +373,22 @@ async function main() {
 
     assert.equal(await frame.locator(".ac-react-down").count(), 0);
     assert.equal(await frame.locator("#ac-tag-menu-btn").isHidden(), true);
+
+    for (const [reply, expected] of [
+      [{ spans: [], groups: [], total_count: 0 }, "No spans recorded for this conversation."],
+      [{ unrelated: [] }, "Span data is unavailable."],
+    ]) {
+      await page.evaluate(async ({ payload, reply }) => {
+        const host = window.__MCP_APP_TEST_HOST__;
+        host.setToolHandler((name) => {
+          const text = JSON.stringify(name === "query_weave_agent_spans_tool" ? reply : { data: [] });
+          return { content: [{ type: "text", text }], structuredContent: { result: text } };
+        });
+        await host.sendToolResult({ content: [], structuredContent: payload });
+      }, { payload: makeConversationPayload({ accessMode: "read-only" }), reply });
+      await frame.locator("#ac-tab-spans").click();
+      await frame.locator("#ac-spans-list").getByText(expected, { exact: true }).waitFor();
+    }
 
     await page.evaluate(async () => {
       await window.__MCP_APP_TEST_HOST__.teardown();

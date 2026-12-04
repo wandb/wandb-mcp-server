@@ -263,7 +263,14 @@ async function ensureSpanWaterfallLoaded(): Promise<void> {
     dispatch({ type: "spansFailed", message: outcome.message }, false);
     return;
   }
-  dispatch({ type: "spansLoaded", spans: buildSpanWaterfall(outcome.data) }, true, true);
+  const page = outcome.data;
+  if (!page || typeof page !== "object" ||
+      !(("spans" in page && Array.isArray(page.spans)) ||
+        ("conversations" in page && Array.isArray(page.conversations)))) {
+    dispatch({ type: "spansFailed", message: "The span query returned an unrecognized result." }, false);
+    return;
+  }
+  dispatch({ type: "spansLoaded", spans: buildSpanWaterfall(page) }, true, true);
 }
 
 function focusFailureAndEvidenceSpan(finding: AgentFailureFinding, spanId?: string | null): void {
@@ -1106,7 +1113,9 @@ function renderSpansView(): void {
   if (state.spans.length === 0) {
     const empty = document.createElement("div");
     empty.className = "ac-empty";
-    empty.textContent = "No spans recorded for this conversation.";
+    empty.textContent = state.spansStatus === "ready"
+      ? "No spans recorded for this conversation."
+      : "Span data is unavailable.";
     spansListEl.appendChild(empty);
     spanDrawerEl.hidden = true;
     return;

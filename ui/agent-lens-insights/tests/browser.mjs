@@ -200,8 +200,10 @@ async function main() {
           if (name === "list_agent_lens_category_example_turns_tool") {
             const examples = structuredClone(fixture.example_turns);
             examples.data[0].failure_evidence_span_ids.unshift("span-root");
+            const text = JSON.stringify(examples);
             return {
-              content: [{ type: "text", text: JSON.stringify(examples) }],
+              content: [{ type: "text", text }],
+              structuredContent: { result: text },
             };
           }
           if (name === "get_agent_lens_failure_attributions_tool") {
