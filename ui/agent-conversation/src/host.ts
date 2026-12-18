@@ -7,6 +7,7 @@ import {
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 import { isAllowedHttpsUrl } from "../../shared/url-guard";
+import { readJsonToolResult } from "../../shared/json-tool-result";
 import {
   ConversationPayloadSchema,
   ToolErrorPayloadSchema,
@@ -222,32 +223,7 @@ export class ConversationHostBridge {
       if (result.isError) {
         return { ok: false, message: extractTextError(result) };
       }
-      if (result.structuredContent !== undefined) {
-        return { ok: true, data: result.structuredContent };
-      }
-      const textBlock = result.content?.find(
-        (c): c is Extract<(typeof result.content)[number], { type: "text" }> => c.type === "text",
-      );
-      if (textBlock?.text) {
-        try {
-          const parsed: unknown = JSON.parse(textBlock.text);
-          if (
-            parsed &&
-            typeof parsed === "object" &&
-            "error" in (parsed as Record<string, unknown>) &&
-            (parsed as Record<string, unknown>).error
-          ) {
-            return {
-              ok: false,
-              message: String((parsed as Record<string, unknown>).message ?? "Server tool returned an error."),
-            };
-          }
-          return { ok: true, data: parsed };
-        } catch {
-          return { ok: true, data: textBlock.text };
-        }
-      }
-      return { ok: true, data: {} };
+      return readJsonToolResult(result);
     } catch (err) {
       const detail = err instanceof Error && err.message ? err.message : "Server tool call failed.";
       return { ok: false, message: detail };

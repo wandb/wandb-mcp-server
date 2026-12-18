@@ -198,8 +198,12 @@ async function main() {
             };
           }
           if (name === "list_agent_lens_category_example_turns_tool") {
+            const examples = structuredClone(fixture.example_turns);
+            examples.data[0].failure_evidence_span_ids.unshift("span-root");
+            const text = JSON.stringify(examples);
             return {
-              content: [{ type: "text", text: JSON.stringify(fixture.example_turns) }],
+              content: [{ type: "text", text }],
+              structuredContent: { result: text },
             };
           }
           if (name === "get_agent_lens_failure_attributions_tool") {
@@ -284,7 +288,7 @@ async function main() {
     const exRowText = await frame.locator(".ali-example-row").first().innerText();
     assert.match(exRowText, /Turn 2/);
     assert.match(exRowText, /High/);
-    assert.match(exRowText, /1 evidence span/);
+    assert.match(exRowText, /2 evidence spans/);
     assert.doesNotMatch(exRowText, /\[\[span:/);
     assert.doesNotMatch(exRowText, /tok\b/);
 
@@ -314,6 +318,13 @@ async function main() {
     assert.equal(await frame.locator(".ali-inspect-btn:focus").count(), 1);
     await frame.locator(".ali-inspect-btn:focus").click();
     await frame.locator(".ali-drawer-turn:focus").waitFor();
+    const cited = frame.getByRole("combobox", { name: "Cited span" });
+    assert.equal(await cited.inputValue(), "span-root");
+    await cited.selectOption("span-tool-8841");
+    assert.equal(await frame.locator("#ali-cited-span:focus").count(), 1);
+    await page.waitForFunction(() => window.__MCP_APP_TEST_HOST__.contextUpdates.some(
+      (u) => u.structuredContent?.selected_evidence_span_id === "span-tool-8841"
+    ));
     // 6. Fullscreen + Open in Forge deep link (/agent-lens/acme/support-agent/conversations/...)
     await frame.locator("#ali-expand-btn").click();
     await frame.locator('#app-root[data-display-mode="fullscreen"]').waitFor({ state: "attached" });
@@ -345,6 +356,25 @@ async function main() {
     assert.match(await frame.locator("#ali-kpi-strip").innerText(), /Unavailable/);
     assert.equal(await frame.locator("#ali-open-forge-btn").isVisible(), false);
     assert.equal(await frame.locator(".ali-preset-btn").first().isVisible(), false);
+    await page.evaluate(() => window.__MCP_APP_TEST_HOST__.teardown());
+
+    const clusterOnly = makeInsightsPayload(7);
+    clusterOnly.failure.breakdownFormat = "clusters";
+    clusterOnly.failure.failingTurnCount = null;
+    Object.assign(clusterOnly.failure.categories[0], {count:null, share:null, conversationCount:null});
+    Object.assign(clusterOnly.failure.categories[0].clusterBreakdowns[0], {frustratedCount:null, frustrationRate:null});
+    await page.evaluate(async ({html, payload}) => {
+      const host = window.__MCP_APP_TEST_HOST__;
+      await host.mount(html, {availableDisplayModes:["inline"]});
+      await host.sendToolResult({content:[], structuredContent:payload});
+    }, {html:appHtmlWithCsp, payload:clusterOnly});
+    assert.match(await frame.locator("#ali-kpi-strip").innerText(), /Failing turns:\s*Unavailable/);
+    await frame.locator(".ali-top-cluster-card").first().click();
+    await page.waitForFunction(() => window.__MCP_APP_TEST_HOST__.toolCalls.some(c =>
+      c.name === "list_agent_lens_category_example_turns_tool" && !("category_id" in c.arguments)
+      && c.arguments.topic_ids?.length === 1 && c.arguments.filters?.[0]?.field === "agent_name"
+    ));
+    assert.match(await frame.locator(".ali-impact-grid").innerText(), /Frustrated turns\s*—/);
     await page.evaluate(() => window.__MCP_APP_TEST_HOST__.teardown());
 
     assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests}`);

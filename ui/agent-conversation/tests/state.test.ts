@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import contractFixture from "../../shared/fixtures/agent-lens-contract.json";
 import { isAllowedHttpsUrl } from "../../shared/url-guard";
+import { readJsonToolResult } from "../../shared/json-tool-result";
 import {
   buildSpanWaterfall,
   parseConversationTags,
@@ -16,6 +17,35 @@ import {
   getVisibleTurns,
   reduceConversationState,
 } from "../src/state";
+
+describe("FastMCP helper responses", () => {
+  it("decodes one matching wire envelope and retains genuine empty pages", () => {
+    const page = { spans: [], groups: [], total_count: 0 };
+    const text = JSON.stringify(page);
+    expect(readJsonToolResult({ structuredContent: { result: text }, content: [{ type: "text", text }] }))
+      .toEqual({ ok: true, data: page });
+    expect(readJsonToolResult({ structuredContent: { result: text } })).toEqual({ ok: true, data: page });
+    expect(readJsonToolResult({ content: [{ type: "text", text }] })).toEqual({ ok: true, data: page });
+  });
+
+  it("preserves native objects, result fields inside data and rich App projections", () => {
+    const native = { result: "user value" };
+    const app = { schema: "wandb.agent_conversation/v1", turns: [] };
+    expect(readJsonToolResult({ structuredContent: native, content: [{ type: "text", text: JSON.stringify(native) }] }))
+      .toEqual({ ok: true, data: native });
+    expect(readJsonToolResult({ structuredContent: { result: JSON.stringify(native) } }))
+      .toEqual({ ok: true, data: native });
+    expect(readJsonToolResult({ structuredContent: app, content: [{ type: "text", text: '{"trace_id":"turn"}' }] }))
+      .toEqual({ ok: true, data: app });
+  });
+
+  it("marks corrupt and error responses unavailable", () => {
+    expect(readJsonToolResult({ structuredContent: { result: "unreadable" } }).ok).toBe(false);
+    const text = JSON.stringify({ error: "agent_lens_unavailable", message: "Breakdown unavailable." });
+    expect(readJsonToolResult({ structuredContent: { result: text }, content: [{ type: "text", text }] }))
+      .toEqual({ ok: false, message: "Breakdown unavailable." });
+  });
+});
 
 function makeSamplePayload(overrides: Partial<ConversationPayload> = {}): ConversationPayload {
   return {

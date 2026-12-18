@@ -15,6 +15,16 @@ export const FailureSeveritySchema = z
   .catch(null)
   .default(null);
 
+const optionalImpact = {
+  conversationCount: z.number().nullable().default(null),
+  failedCount: z.number().nullable().default(null),
+  frustratedCount: z.number().nullable().default(null),
+  failureRate: z.number().nullable().default(null),
+  frustrationRate: z.number().nullable().default(null),
+  averageLatencyMs: z.number().nullable().default(null),
+  averageCostPerTurnUsd: z.number().nullable().default(null),
+};
+
 export const ClusterBreakdownItemSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -23,27 +33,15 @@ export const ClusterBreakdownItemSchema = z.object({
   severity: FailureSeveritySchema,
   count: z.number().default(0),
   share: z.number().default(0),
-  conversationCount: z.number().default(0),
-  failedCount: z.number().default(0),
-  frustratedCount: z.number().default(0),
-  failureRate: z.number().default(0),
-  frustrationRate: z.number().default(0),
-  averageLatencyMs: z.number().default(0),
-  averageCostPerTurnUsd: z.number().default(0),
+  ...optionalImpact,
 });
 
 export const InsightsCategorySchema = z.object({
   categoryId: z.string(),
   label: z.string(),
-  count: z.number().default(0),
-  share: z.number().default(0),
-  conversationCount: z.number().default(0),
-  failedCount: z.number().default(0),
-  frustratedCount: z.number().default(0),
-  failureRate: z.number().default(0),
-  frustrationRate: z.number().default(0),
-  averageLatencyMs: z.number().default(0),
-  averageCostPerTurnUsd: z.number().default(0),
+  count: z.number().nullable().default(null),
+  share: z.number().nullable().default(null),
+  ...optionalImpact,
   clusterBreakdowns: z.array(ClusterBreakdownItemSchema).default([]),
 });
 
@@ -67,6 +65,7 @@ export const InsightsClusterSchema = z.object({
 });
 
 export const SignatureSectionSchema = z.object({
+  breakdownFormat: z.enum(["categories", "clusters"]).optional(),
   turnCount: z.number().nullable().default(0),
   failingTurnCount: z.number().nullable().default(null),
   categories: z.array(InsightsCategorySchema).default([]),

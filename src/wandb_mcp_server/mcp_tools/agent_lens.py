@@ -22,6 +22,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Any, Dict, List, Literal, Optional, Sequence
 from urllib.parse import quote
 from uuid import UUID
@@ -91,6 +92,71 @@ def _volume_path(signature_type: str) -> str:
 def _category_examples_path(signature_type: str, category_id: str) -> str:
     """Build the drilldown path, percent-encoding the caller-supplied category."""
     return f"/insights/{quote(signature_type, safe='')}/categories/{quote(category_id, safe='')}/example-turns"
+
+
+def _cluster_examples_path(signature_type: str, topic_id: str) -> str:
+    return f"/insights/{quote(signature_type, safe='')}/clusters/{quote(topic_id, safe='')}/example-turns"
+
+
+def _unsupported_cluster_filter() -> ToolErrorJSON:
+    return tool_error_json(
+        structured_error(
+            "agent_lens_filter_unavailable",
+            "This installation exposes project-wide clusters. The requested filter could not be verified for this window. "
+            "Omit filters to request the project view.",
+        )
+    )
+
+
+async def _single_agent_traces(entity: str, project: str, params: dict) -> Optional[int]:
+    """Bounded independent proof that the entire trace window belongs to the requested agent."""
+    from wandb_mcp_server.instrumented_server import run_sync_in_current_tool
+    from wandb_mcp_server.mcp_tools.agents import query_agent_spans
+
+    filters = json.loads(params["filters"])
+    if len(filters) != 1:
+        return None
+    selected = filters[0]
+    if selected.get("field") != "agent_name" or selected.get("exclude") or len(selected["values"]) != 1:
+        return None
+    raw = await run_sync_in_current_tool(
+        partial(
+            query_agent_spans,
+            entity,
+            project,
+            started_after=params["start_at"],
+            started_before=params["end_at"],
+            group_by=[{"source": "column", "key": "agent_name"}],
+            measures=[
+                {
+                    "alias": "distinct_traces",
+                    "aggregation": "count_distinct",
+                    "value_type": "string",
+                    "value": {"source": "field", "key": "trace_id"},
+                }
+            ],
+            limit=2,
+        )
+    )
+    if isinstance(raw, ToolErrorJSON):
+        return None
+    try:
+        page = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(page, dict) or "_truncation" in page or type(page.get("total_count")) is not int:
+        return None
+    rows = page.get("groups")
+    if rows == [] and page.get("total_count") == 0:
+        return 0
+    if not isinstance(rows, list) or len(rows) != 1 or page.get("total_count") != 1:
+        return None
+    row = rows[0]
+    if not isinstance(row, dict) or row.get("group_keys") != {"agent_name": selected["values"][0]}:
+        return None
+    metrics = row.get("metrics")
+    count = metrics.get("distinct_traces") if isinstance(metrics, dict) else None
+    return count if type(count) is int and count > 0 else None
 
 
 def _tag_path(tag_id: str) -> str:
@@ -424,14 +490,79 @@ def _resolve_window(
 def _classified_week(coverage: Any) -> Optional[Dict[str, str]]:
     """Resolve the half-open UTC interval for the last classified week."""
     data = coverage.get("data") if isinstance(coverage, dict) else None
-    latest = data.get("latest_week") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or "latest_week" not in data:
+        raise ValueError("Missing classified week")
+    latest = data["latest_week"]
     if latest is None:
         return None
+    if not isinstance(latest, str):
+        raise ValueError("Invalid classified week")
     start = parse_timestamp(latest, "latest_week")
     return {
         "start_at": start.isoformat().replace("+00:00", "Z"),
         "end_at": (start + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
     }
+
+
+async def resolve_classified_week(
+    coverage: Any, status: Any, *, tool_name: str, entity_name: str, project_name: str, track_params: dict
+) -> Optional[Dict[str, str]]:
+    """Resolve one UTC calendar week for all sections and drilldowns in this request."""
+    reported = _classified_week(coverage)
+    runs = status.get("data") if isinstance(status, dict) else None
+    if reported is None or not isinstance(runs, list):
+        return reported
+    # Some versions compute latest_week from the start of a successful clustering job's input.
+    # When both jobs actually covered a newer week, confirm that it contains classified turns.
+    windows = {}
+    for run in runs:
+        if (
+            not isinstance(run, dict)
+            or run.get("signature_type") not in ("intent", "failure")
+            or not all(isinstance(run.get(k), str) for k in ("completed_at", "window_start", "window_end"))
+        ):
+            continue
+        try:
+            start = parse_timestamp(run["window_start"], "window_start")
+            end = parse_timestamp(run["window_end"], "window_end")
+            completed = parse_timestamp(run["completed_at"], "completed_at")
+        except ValueError:
+            continue
+        if start < end and completed >= end:
+            kind = run["signature_type"]
+            if kind not in windows or completed > windows[kind][0]:
+                windows[kind] = (completed, start, end)
+    if len(windows) != 2:
+        return reported
+    overlap_end = min(item[2] for item in windows.values())
+    if max(item[1] for item in windows.values()) >= overlap_end:
+        return reported
+    last = overlap_end - timedelta(milliseconds=1)
+    monday = (last - timedelta(days=last.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    if monday <= parse_timestamp(reported["start_at"], "start_at"):
+        return reported
+    proposed = {
+        "start_at": monday.isoformat().replace("+00:00", "Z"),
+        "end_at": (monday + timedelta(days=7)).isoformat().replace("+00:00", "Z"),
+    }
+    observed = await fetch_agent_lens_json(
+        _breakdowns_path("intent"),
+        tool_name=tool_name,
+        method="GET",
+        entity_name=entity_name,
+        project_name=project_name,
+        track_params=track_params,
+        params=proposed,
+    )
+    data = observed.get("data") if isinstance(observed, dict) else None
+    return (
+        proposed
+        if isinstance(data, dict)
+        and type(data.get("turn_count")) is int
+        and data["turn_count"] > 0
+        and (isinstance(data.get("categories"), list) or data.get("breakdown_format") == "clusters")
+        else reported
+    )
 
 
 def _bounded_list(values: Sequence[str], maximum: int, field: str) -> List[str]:
@@ -534,6 +665,104 @@ async def _agent_lens_request(
 
 
 async def fetch_agent_lens_json(
+    path: str,
+    *,
+    tool_name: str,
+    method: str,
+    entity_name: str,
+    project_name: str,
+    track_params: Dict[str, object],
+    params: Optional[Dict[str, object]] = None,
+    body: Optional[Dict[str, object]] = None,
+    api_version: Literal["v1", "internal"] = "internal",
+    preserve_null_keys: Sequence[str] = (),
+) -> Dict[str, object] | ToolErrorJSON:
+    """Use the category API when available, or its documented read-only cluster counterpart."""
+    scope = dict(tool_name=tool_name, entity_name=entity_name, project_name=project_name, track_params=track_params)
+    result = await _fetch_agent_lens_once(
+        path,
+        method=method,
+        params=params,
+        body=body,
+        api_version=api_version,
+        preserve_null_keys=preserve_null_keys,
+        **scope,
+    )
+    # Both versions share this trusted origin. Never turn an authorization error, timeout, bad input,
+    # overload, or a failed write into a second operation.
+    if method != "GET" or api_version != "internal" or not isinstance(result, ToolErrorJSON):
+        return result
+    if json.loads(result).get("status_code") != 404:
+        return result
+    match = re.fullmatch(r"/insights/(failure|intent)/(breakdowns|volume)", path)
+    if not match:
+        return result
+    signature, resource = match.groups()
+    params = dict(params or {})
+    if resource == "volume":
+        if params.get("filters"):
+            return _unsupported_cluster_filter()
+        if params.get("include_cluster_counts"):
+            return _invalid_argument(
+                "Per-cluster volume counts are unavailable on this installation. Retry with include_cluster_counts=False."
+            )
+        return await _fetch_agent_lens_once(f"/insights/{signature}/volume/query", method="POST", body=params, **scope)
+    return await _cluster_report(signature, params, scope)
+
+
+async def _cluster_report(signature: str, params: dict, scope: dict) -> Dict[str, object] | ToolErrorJSON:
+    dates = {k: params[k] for k in ("start_at", "end_at")}
+    traces = None
+    if params.get("filters"):
+        traces = await _single_agent_traces(scope["entity_name"], scope["project_name"], params)
+        if traces is None:
+            return _unsupported_cluster_filter()
+    alternate = await _fetch_agent_lens_once(
+        f"/insights/{signature}/cluster-breakdowns", method="GET", params=dates, **scope
+    )
+    if isinstance(alternate, ToolErrorJSON):
+        return alternate
+    data = alternate.get("data")
+    if (
+        not isinstance(data, dict)
+        or type(data.get("turn_count")) is not int
+        or data["turn_count"] < 0
+        or ("clusters" not in data or data["clusters"] is not None and not isinstance(data["clusters"], list))
+    ):
+        return tool_error_json(structured_error("agent_lens_invalid_response", "Cluster breakdown data unavailable."))
+    clusters = data["clusters"] or []
+    if any(
+        not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+        or not row["id"]
+        or any(
+            row.get(key) is not None and not isinstance(row[key], str)
+            for key in ("title", "label", "description", "primary_category", "median_severity")
+        )
+        or type(row.get("count")) is not int
+        or not 0 <= row["count"] <= data["turn_count"]
+        or type(row.get("conversation_count")) is not int
+        or not 0 <= row["conversation_count"] <= row["count"]
+        or (
+            row.get("failed_count") is not None
+            and (type(row["failed_count"]) is not int or not 0 <= row["failed_count"] <= row["count"])
+        )
+        or any(
+            value is not None
+            and (type(value) not in (int, float) or value < 0 or isinstance(value, float) and not math.isfinite(value))
+            for value in (row.get("average_latency_ms"), row.get("average_cost_per_turn_usd"))
+        )
+        for row in clusters
+    ) or len({row["id"] for row in clusters}) != len(clusters):
+        return tool_error_json(
+            structured_error("agent_lens_invalid_response", "Invalid cluster counts in this window.")
+        )
+    if traces is not None and data["turn_count"] != traces:
+        return _unsupported_cluster_filter()
+    return {**alternate, "data": {**data, "clusters": clusters, "breakdown_format": "clusters"}}
+
+
+async def _fetch_agent_lens_once(
     path: str,
     *,
     tool_name: str,
@@ -714,6 +943,13 @@ def _rank_top_clusters(breakdown_data: Any, top_n: int) -> List[Dict[str, Any]]:
     """Extract and sort clusters across categories by turn count descending."""
     if not isinstance(breakdown_data, dict):
         return []
+    if breakdown_data.get("breakdown_format") == "clusters":
+        clusters = [
+            dict(c, category=c.get("primary_category"))
+            for c in breakdown_data["clusters"]
+            if isinstance(c, dict) and type(c.get("count")) is int and c["count"] >= 0
+        ]
+        return sorted(clusters, key=lambda c: c["count"], reverse=True)[:top_n]
     categories = breakdown_data.get("categories")
     if not isinstance(categories, list):
         return []
@@ -882,7 +1118,14 @@ async def get_category_breakdowns(
             if isinstance(cov_res, ToolErrorJSON):
                 return cov_res
             try:
-                classified = _classified_week(cov_res)
+                classified = await resolve_classified_week(
+                    cov_res,
+                    status_res,
+                    tool_name="get_category_breakdowns",
+                    entity_name=entity_name,
+                    project_name=project_name,
+                    track_params=track,
+                )
             except (TypeError, ValueError):
                 return _invalid_argument("Agent Lens returned an invalid coverage week")
             if classified:
@@ -890,6 +1133,13 @@ async def get_category_breakdowns(
                 params.update(window)
                 if volume_params is not None:
                     volume_params.update(window)
+            else:
+                return tool_error_json(
+                    structured_error(
+                        "agent_lens_unclassified",
+                        "No classified week is available. Supply explicit dates to inspect a different interval.",
+                    )
+                )
 
     if signature_type in {"intent", "failure"}:
         tasks: List[Any] = [
@@ -1143,7 +1393,7 @@ async def list_category_example_turns(
     entity_name: str,
     project_name: str,
     signature_type: Literal["intent", "failure"],
-    category_id: str,
+    category_id: Optional[str] = None,
     start_at: Optional[str] = None,
     end_at: Optional[str] = None,
     topic_ids: Optional[List[str]] = None,
@@ -1155,13 +1405,11 @@ async def list_category_example_turns(
 ) -> str:
     """Page or stratified-sample example turns for one intent or failure category."""
     if signature_type not in {"intent", "failure"}:
-        return (
-            _invalid_argument('signature_type must be "intent", "failure", or "failure"')
-            if False
-            else _invalid_argument('signature_type must be "intent" or "failure"')
-        )
-    if not str(category_id).strip():
+        return _invalid_argument('signature_type must be "intent" or "failure"')
+    if category_id is not None and not category_id.strip():
         return _invalid_argument("category_id must be a non-empty category identifier")
+    if category_id is None and (not topic_ids or (len(topic_ids) != 1 and per_topic_limit is None)):
+        return _invalid_argument("Supply category_id, one topic_id, or per_topic_limit with topic_ids.")
     if not 1 <= limit <= MAX_EXAMPLE_LIMIT:
         return _invalid_argument(f"limit must be between 1 and {MAX_EXAMPLE_LIMIT}")
     if per_topic_limit is not None:
@@ -1175,26 +1423,37 @@ async def list_category_example_turns(
     try:
         resolved_win, _ = _resolve_window(start_at, end_at, window_days=7 if window_days is None else window_days)
         if start_at is None and window_days is None:
-            coverage = await fetch_agent_lens_json(
-                LATEST_WEEK_PATH,
+            read_scope = dict(
                 tool_name="list_category_example_turns",
-                method="GET",
                 entity_name=entity_name,
                 project_name=project_name,
                 track_params={},
             )
+            coverage, status = await asyncio.gather(
+                fetch_agent_lens_json(LATEST_WEEK_PATH, method="GET", **read_scope),
+                fetch_agent_lens_json(CLUSTERING_STATUS_PATH, method="GET", **read_scope),
+            )
             if isinstance(coverage, ToolErrorJSON):
                 return coverage
-            resolved_win = _classified_week(coverage) or resolved_win
+            classified = await resolve_classified_week(coverage, status, **read_scope)
+            if classified is None:
+                return tool_error_json(
+                    structured_error(
+                        "agent_lens_unclassified",
+                        "No classified week is available. Supply explicit dates to inspect a different interval.",
+                    )
+                )
+            resolved_win = classified
         base_params: Dict[str, Any] = dict(resolved_win)
         validated_topics = _bounded_list(topic_ids, MAX_TOPIC_IDS, "topic_ids") if topic_ids else None
+        if category_id is None and any(topic in {".", ".."} for topic in validated_topics or []):
+            return _invalid_argument("Invalid cluster identifier")
         serialized_filters = _serialize_insights_filters(filters)
         if serialized_filters is not None:
             base_params["filters"] = serialized_filters
     except ValueError as error:
         return _invalid_argument(str(error))
 
-    path = _category_examples_path(signature_type, category_id)
     track = {
         "entity_name": entity_name,
         "project_name": project_name,
@@ -1202,21 +1461,30 @@ async def list_category_example_turns(
         "filters": bool(filters),
     }
 
+    scope = dict(
+        tool_name="list_category_example_turns", entity_name=entity_name, project_name=project_name, track_params=track
+    )
+    if category_id is None and serialized_filters:
+        report = await _cluster_report(signature_type, base_params, scope)
+        if isinstance(report, ToolErrorJSON):
+            return report
+        base_params.pop("filters")
+
+    async def fetch_examples(params: Dict[str, Any], topics: List[str]) -> Dict[str, Any] | ToolErrorJSON:
+        if category_id is None:
+            path = _cluster_examples_path(signature_type, topics[0])
+        else:
+            path = _category_examples_path(signature_type, category_id)
+            if topics:
+                params["topic_ids[]"] = topics
+        return await fetch_agent_lens_json(path, method="GET", params=params, **scope)
+
     if per_topic_limit is not None and validated_topics:
         semaphore = asyncio.Semaphore(_STRATIFIED_CONCURRENCY)
 
         async def _fetch_one_topic(topic_id: str) -> tuple[str, Dict[str, object] | ToolErrorJSON]:
             async with semaphore:
-                topic_params = {**base_params, "topic_ids[]": [topic_id], "limit": per_topic_limit}
-                res = await fetch_agent_lens_json(
-                    path,
-                    tool_name="list_category_example_turns",
-                    method="GET",
-                    entity_name=entity_name,
-                    project_name=project_name,
-                    track_params=track,
-                    params=topic_params,
-                )
+                res = await fetch_examples({**base_params, "limit": per_topic_limit}, [topic_id])
                 return topic_id, res
 
         pairs = await asyncio.gather(*(_fetch_one_topic(tid) for tid in validated_topics))
@@ -1233,20 +1501,13 @@ async def list_category_example_turns(
         return _compact_json(_truncate_response({"data": combined_rows, "by_topic": by_topic, "next_cursor": None}))
 
     params = dict(base_params)
-    if validated_topics:
-        params["topic_ids[]"] = validated_topics
     params["limit"] = limit
     if cursor:
         params["cursor"] = cursor
-    return await _agent_lens_request(
-        "list_category_example_turns",
-        "GET",
-        path,
-        entity_name,
-        project_name,
-        track,
-        params=params,
-    )
+    result = await fetch_examples(params, validated_topics or [])
+    if isinstance(result, ToolErrorJSON):
+        return result
+    return _compact_json(_truncate_response(_project_response("list_category_example_turns", result)))
 
 
 async def get_failure_attributions(
@@ -1717,8 +1978,11 @@ Returns `{"data": [{"signature_type", "completed_at", "window_start", "window_en
 GET_CATEGORY_BREAKDOWNS_TOOL_DESCRIPTION = """Summarize Agent Lens intent and failure categories, clusters, coverage, and optional volume (`<= 30d`).
 
 <when_to_use>
-Primary aggregate view for user intents, failure modes, and severities via
-`/api/insights/{type}/breakdowns`. Omit dates and `window_days` to use the latest
+Primary aggregate view for user intents, failure modes, and severities.
+On cluster-only installations, `data.breakdown_format="clusters"` returns measured cluster counts.
+Clusters may overlap. Category totals and a distinct failing-turn total can be unavailable.
+An agent filter requires a verified single-agent window on those installations.
+Omit dates and `window_days` to use the latest
 classified week. An explicit `window_days` selects the trailing interval. Responses
 can include `coverage`, `clustering_status`, and `empty_diagnostics`. Pass `top_n_clusters` (1-100) for
 ranked clusters, `include_volume=True` for bucketed trends, or `filters`.
@@ -1745,7 +2009,8 @@ Returns `{"data": [Cluster], "volume"?: {"time_bucket_seconds", "buckets"}}`.
 LIST_CATEGORY_EXAMPLE_TURNS_TOOL_DESCRIPTION = f"""Page or stratified-sample example turns for an Agent Lens category (`start_at`..`end_at` <= 30d).
 
 <when_to_use>
-Ground categories/clusters in real `conversation_id` and `trace_id` handles. Pass
+Ground categories/clusters in real `conversation_id` and `trace_id` handles. For a
+cluster-only breakdown, omit `category_id` and supply its `topic_ids`. Pass
 the breakdown's exact UTC dates and filters to inspect the same population. For
 balanced sampling across clusters, pass `topic_ids` (1-{MAX_TOPIC_IDS}) AND
 `per_topic_limit` (1-{MAX_PER_TOPIC_LIMIT}, omit `cursor`) to fetch up to N
