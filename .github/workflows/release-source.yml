@@ -39,7 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          # The synthetic PR merge ref can advance while this run waits in the queue.
+          ref: ${{ github.event_name == 'pull_request' && github.sha || inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -250,7 +251,7 @@ jobs:
       - name: Check out the reviewed vulnerability waiver policy from the dispatching ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || github.ref }}
           path: release-policy
           sparse-checkout: |
             release/vulnerability-waivers.json
