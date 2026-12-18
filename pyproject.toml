@@ -18,7 +18,7 @@ dependencies = [
     "cryptography>=50.0.2",
     # Security floors for transitive runtime dependencies.
     "certifi>=2026.11.20",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "pillow>=13.0.0",
     "urllib3>=2.8.0",
 ]
