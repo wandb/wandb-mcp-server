@@ -466,7 +466,7 @@ def _normalize_message(msg: Any, idx: int) -> tuple[Dict[str, Any], Dict[str, An
     )
 
 
-def _normalize_turn(raw_turn: Dict[str, Any], turn_index: int) -> Dict[str, Any]:
+def _normalize_turn(raw_turn: Dict[str, Any], turn_index: int, turn_number: Optional[int] = None) -> Dict[str, Any]:
     trace_id = str(raw_turn.get("trace_id") or raw_turn.get("id") or "").strip() or None
     span_id = str(raw_turn.get("span_id") or raw_turn.get("root_span_id") or "").strip() or None
     agent_name = str(raw_turn.get("agent_name") or "").strip() or None
@@ -563,7 +563,10 @@ def _normalize_turn(raw_turn: Dict[str, Any], turn_index: int) -> Dict[str, Any]
     )
 
     return {
+        # Keep the result index stable for selection and feedback. Only conversation
+        # pages establish a chronological position for the Inspector.
         "turnIndex": turn_index,
+        "turnNumber": turn_number,
         "traceId": trace_id,
         "spanId": span_id,
         "agentName": agent_name,
@@ -602,6 +605,7 @@ def build_agent_conversation_result(
     conversation_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     offset: int = 0,
+    sort_direction: Literal["asc", "desc"] = "asc",
     selected_failure: Optional[Dict[str, str]] = None,
     access_mode: Optional[Literal["read-only", "read-write"]] = None,
     agent_lens_available: Optional[bool] = None,
@@ -639,9 +643,17 @@ def build_agent_conversation_result(
         resolved_conv_id = str(data.get("conversation_id") or conversation_id or "").strip() or None
         raw_turns = data.get("turns") if isinstance(data.get("turns"), list) else []
         start_index = max(0, int(offset or 0))
-        turns = [
-            _normalize_turn(turn, start_index + i + 1) for i, turn in enumerate(raw_turns) if isinstance(turn, dict)
-        ]
+        total = data.get("total_turns")
+        turns = []
+        for i, turn in enumerate(raw_turns, start=start_index):
+            if not isinstance(turn, dict):
+                continue
+            number = None
+            if sort_direction == "asc":
+                number = i + 1
+            elif type(total) is int and total >= start_index + len(raw_turns):
+                number = total - i
+            turns.append(_normalize_turn(turn, i + 1, number))
         resolved_trace_id = trace_id or (turns[0]["traceId"] if len(turns) == 1 else None)
         total_turns = _safe_int(data.get("total_turns"), len(turns))
         has_more = bool(data.get("has_more")) or (start_index + len(turns) < total_turns)
@@ -803,6 +815,7 @@ def render_agent_conversation(
         project_name=project_name,
         conversation_id=conversation_id,
         offset=offset,
+        sort_direction=sort_direction,
         selected_failure=selected_failure,
         access_mode=_access_mode,
         agent_lens_available=_agent_lens_available,

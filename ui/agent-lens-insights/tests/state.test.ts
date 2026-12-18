@@ -131,6 +131,16 @@ describe("Insights schema, markdown brief & state reducer", () => {
     const embedded = parseEmbeddedConversation(contractFixture.weave_conversation);
     expect(embedded?.conversationId).toBe("conv-stripe-8841");
     expect(embedded?.turns).toHaveLength(2);
+    expect(embedded?.turns[1]?.turnNumber).toBe(2);
+  });
+
+  it("does not number standalone traces in raw or structured previews", () => {
+    const rawTrace = contractFixture.weave_conversation.turns[1];
+    expect(parseEmbeddedConversation(rawTrace)?.turns[0]?.turnNumber).toBeNull();
+    const trace = { schema: "wandb.agent_conversation/v1", mode: "trace", turns: [{ turnIndex: 1 }] };
+    expect(parseEmbeddedConversation(trace)?.turns[0]?.turnNumber).toBeNull();
+    const page = { ...trace, mode: "conversation", turns: [{ turnIndex: 1, turnNumber: 8 }] };
+    expect(parseEmbeddedConversation(page)?.turns[0]?.turnNumber).toBe(8);
   });
 
   it("emits the product failureClusterToMarkdown brief and Forge deep links when a cluster + turn are selected", () => {

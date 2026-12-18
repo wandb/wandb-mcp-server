@@ -228,7 +228,10 @@ async function main() {
           }
           if (name === "query_weave_agent_spans_tool") {
             const spans = fixture.weave_conversation_spans.conversations[0].spans.map(
-              ({ name, parent_id, ...span }) => ({ ...span, span_name: name, parent_span_id: parent_id ?? null }),
+              ({ name, parent_id, ...span }) => ({
+                ...span, span_name: name, parent_span_id: parent_id ?? null,
+                conversation_id: fixture.weave_conversation_spans.conversations[0].conversation_id,
+              }),
             );
             const text = JSON.stringify({ spans, groups: [], total_count: spans.length });
             return { content: [{ type: "text", text }], structuredContent: { result: text } };
@@ -294,6 +297,7 @@ async function main() {
     await frame.locator(".ac-turn-card").first().waitFor();
     assert.deepEqual(await frame.locator(".ac-tab").allInnerTexts(), ["Thread", "Spans"]);
     assert.equal(await frame.locator(".ac-turn-card").count(), 2);
+    assert.deepEqual(await frame.locator(".ac-turn-card .ac-turn-num").allTextContents(), ["Turn 1", "Turn 2"]);
     assert.match(await frame.locator(".ac-copy-conv-btn").innerText(), /conv:conv-stripe-8841/);
     assert.match(await frame.locator(".ac-turn-ts").first().innerText(), /UTC/);
 
@@ -361,6 +365,35 @@ async function main() {
     assert.deepEqual(await page.evaluate(() => window.__MCP_APP_TEST_HOST__.openedLinks), [
       "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv-stripe-8841/spans/turns/trace-stripe-8841/spans/span-tool-8841",
     ]);
+
+    // Opening the same turn in isolation preserves its identity, not its position.
+    const second = makeConversationPayload().turns[1];
+    const threadUrl = "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv-stripe-8841/thread/turns/trace-stripe-8841";
+    await frame.locator("#ac-tab-conversation").click();
+    await frame.locator(".ac-turn-card").nth(1).press("Enter");
+    await frame.locator("#ac-open-forge-btn").click();
+    await page.waitForFunction(() => window.__MCP_APP_TEST_HOST__.openedLinks.length === 2);
+    await page.evaluate(async (payload) => {
+      await window.__MCP_APP_TEST_HOST__.sendToolResult({ content: [], structuredContent: payload });
+    }, makeConversationPayload({
+      mode: "trace",
+      conversationId: null,
+      traceId: second.traceId,
+      turns: [{ ...second, turnIndex: 1, turnNumber: null }],
+      summary: { turnCount: 1, totalTurns: 1 },
+    }));
+    await frame.locator(".ac-turn-card .ac-turn-num").filter({ hasText: "Selected trace" }).waitFor();
+    assert.equal(await frame.locator(".ac-turn-card .ac-turn-num").textContent(), "Selected trace");
+    await frame.locator(".ac-failure-row .ac-turn-num").filter({ hasText: "Selected trace" }).waitFor();
+    assert.equal(await frame.locator(".ac-react-up").getAttribute("aria-label"), "Thumbs up Selected trace");
+    await frame.locator("#ac-open-forge-btn").click();
+    await page.waitForFunction(() => window.__MCP_APP_TEST_HOST__.openedLinks.length === 3);
+    assert.deepEqual(await page.evaluate(() => window.__MCP_APP_TEST_HOST__.openedLinks.slice(1)), [threadUrl, threadUrl]);
+    await frame.locator(".ac-focus-evidence-btn").first().click();
+    await frame.locator("#ac-open-forge-btn").click();
+    await page.waitForFunction(() => window.__MCP_APP_TEST_HOST__.openedLinks.length === 4);
+    const links = await page.evaluate(() => window.__MCP_APP_TEST_HOST__.openedLinks);
+    assert.equal(links[3], links[0]);
 
     // 6. Read-only mode hides write controls and blocks http:// URL
     await page.setViewportSize({ width: 540, height: 640 });

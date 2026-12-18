@@ -154,7 +154,7 @@ export interface EmbeddedDrawerMessage {
 }
 
 export interface EmbeddedDrawerTurn {
-  turnIndex: number;
+  turnNumber: number | null;
   traceId: string | null;
   isError: boolean;
   errorMessage: string | null;
@@ -500,7 +500,9 @@ export function parseEmbeddedConversation(rawStructuredOrJson: unknown): Embedde
       traceId: typeof rec.traceId === "string" ? rec.traceId : null,
       agentName: typeof rec.agentName === "string" ? rec.agentName : null,
       turns: (rec.turns as Array<Record<string, unknown>>).map((t, i) => ({
-        turnIndex: typeof t.turnIndex === "number" ? t.turnIndex : i + 1,
+        turnNumber: typeof t.turnNumber === "number" ? t.turnNumber
+          : rec.mode === "trace" || t.turnNumber === null ? null
+          : typeof t.turnIndex === "number" ? t.turnIndex : i + 1,
         traceId: typeof t.traceId === "string" ? t.traceId : null,
         isError: Boolean(t.isError),
         errorMessage: typeof t.errorMessage === "string" ? t.errorMessage : null,
@@ -542,7 +544,7 @@ export function parseEmbeddedConversation(rawStructuredOrJson: unknown): Embedde
       );
       const hasMsgErr = parsedMessages.some((pm) => Boolean(pm.error));
       return {
-        turnIndex: i + 1,
+        turnNumber: Array.isArray(rec.turns) ? i + 1 : null,
         traceId: typeof t.trace_id === "string" ? t.trace_id : null,
         isError:
           String(t.status_code ?? "").toUpperCase() === "ERROR" || Boolean(t.error) || hasMsgErr,

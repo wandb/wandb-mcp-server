@@ -12,6 +12,7 @@ import {
   parseTagCatalog,
   sameTraceId,
   type AgentFailureFinding,
+  type ConversationPayload,
   type NormalizedMessage,
   type NormalizedTurn,
   type SpanWaterfallNode,
@@ -25,6 +26,7 @@ import {
   getEvidenceSpanIdsSet,
   getVisibleTurns,
   reduceConversationState,
+  turnLabel,
   type ConversationAction,
   type ConversationState,
 } from "./state";
@@ -249,9 +251,9 @@ async function ensureSpanWaterfallLoaded(): Promise<void> {
   const outcome = await bridge.invokeJsonTool("query_weave_agent_spans_tool", {
     entity_name: payload.entityName,
     project_name: payload.projectName,
-    ...(payload.conversationId
-      ? { conversation_id: payload.conversationId }
-      : { trace_id: payload.traceId }),
+    ...((payload.mode === "trace" || !payload.conversationId) && payload.traceId
+      ? { trace_id: payload.traceId }
+      : { conversation_id: payload.conversationId }),
     include_details: true,
     include_costs: true,
     sort_by: "started_at",
@@ -270,7 +272,11 @@ async function ensureSpanWaterfallLoaded(): Promise<void> {
     dispatch({ type: "spansFailed", message: "The span query returned an unrecognized result." }, false);
     return;
   }
-  dispatch({ type: "spansLoaded", spans: buildSpanWaterfall(page) }, true, true);
+  const spans = buildSpanWaterfall(page);
+  const selected = payload.mode === "trace" && payload.traceId
+    ? spans.filter((span) => sameTraceId(span.traceId, payload.traceId))
+    : spans;
+  dispatch({ type: "spansLoaded", spans: selected }, true, true);
 }
 
 function focusFailureAndEvidenceSpan(finding: AgentFailureFinding, spanId?: string | null): void {
@@ -529,7 +535,9 @@ function renderFailuresPanel(): void {
     const matchedTurn = state.payload?.turns.find((t) => sameTraceId(t.traceId, finding.traceId));
     const turnChip = document.createElement("span");
     turnChip.className = "ac-turn-num";
-    turnChip.textContent = matchedTurn ? `Turn #${matchedTurn.turnIndex}` : finding.traceId.slice(0, 10);
+    turnChip.textContent = matchedTurn && state.payload
+      ? turnLabel(state.payload, matchedTurn, "Turn #")
+      : finding.traceId.slice(0, 10);
     badges.appendChild(turnChip);
 
     const sevLabel = formatFailureSeverity(finding.failureSeverity);
@@ -555,7 +563,7 @@ function renderFailuresPanel(): void {
 
     head.appendChild(badges);
 
-    if (finding.evidenceSpanIds.length > 0 && state.payload?.conversationId) {
+    if (finding.evidenceSpanIds.length > 0 && (state.payload?.conversationId || state.payload?.traceId)) {
       const jumpBtn = document.createElement("button");
       jumpBtn.type = "button";
       jumpBtn.className = "ac-mini-btn ac-focus-evidence-btn";
@@ -797,7 +805,7 @@ function renderTurnMessages(turn: NormalizedTurn): HTMLElement {
   return container;
 }
 
-function renderTurnCard(turn: NormalizedTurn, writable: boolean): HTMLElement {
+function renderTurnCard(payload: ConversationPayload, turn: NormalizedTurn, writable: boolean): HTMLElement {
   const card = document.createElement("article");
   card.className = "ac-turn-card";
   const isSelected =
@@ -836,7 +844,8 @@ function renderTurnCard(turn: NormalizedTurn, writable: boolean): HTMLElement {
 
   const numEl = document.createElement("span");
   numEl.className = "ac-turn-num";
-  numEl.textContent = `Turn ${turn.turnIndex}`;
+  const label = turnLabel(payload, turn);
+  numEl.textContent = label;
   leftBadges.appendChild(numEl);
 
   const tsText = formatTurnTimestamp(turn.startedAt);
@@ -887,7 +896,7 @@ function renderTurnCard(turn: NormalizedTurn, writable: boolean): HTMLElement {
     upBtn.className = "ac-mini-btn ac-react-up";
     upBtn.textContent = "👍";
     upBtn.disabled = state.isSubmittingAction;
-    upBtn.ariaLabel = `Thumbs up Turn ${turn.turnIndex}`;
+    upBtn.ariaLabel = `Thumbs up ${label}`;
     upBtn.addEventListener("click", () => void submitReaction(turn, "👍"));
 
     const downBtn = document.createElement("button");
@@ -895,7 +904,7 @@ function renderTurnCard(turn: NormalizedTurn, writable: boolean): HTMLElement {
     downBtn.className = "ac-mini-btn ac-react-down";
     downBtn.textContent = "👎";
     downBtn.disabled = state.isSubmittingAction;
-    downBtn.ariaLabel = `Thumbs down Turn ${turn.turnIndex}`;
+    downBtn.ariaLabel = `Thumbs down ${label}`;
     downBtn.addEventListener("click", () => void submitReaction(turn, "👎"));
 
     const noteBtn = document.createElement("button");
@@ -1400,7 +1409,7 @@ function render(): void {
   convViewEl.hidden = false;
   convViewEl.replaceChildren();
   for (const turn of visibleTurns) {
-    convViewEl.appendChild(renderTurnCard(turn, writable));
+    convViewEl.appendChild(renderTurnCard(payload, turn, writable));
   }
 }
 
@@ -1425,8 +1434,16 @@ expandBtn.addEventListener("click", async () => {
 });
 
 openForgeBtn.addEventListener("click", async () => {
+  const payload = state.payload;
+  if (payload?.mode === "trace" && !payload.conversationId && bridge.canCallServerTools()) {
+    if (state.spansStatus === "loading") return;
+    const tab = state.activeTab;
+    await ensureSpanWaterfallLoaded();
+    if (payload !== state.payload || tab !== state.activeTab || state.spansStatus === "error") return;
+  }
   const url = buildActiveConversationForgeLink(state);
   if (!url) {
+    dispatch({ type: "banner", kind: "warning", message: "Could not identify the conversation for this trace in Forge." }, false);
     return;
   }
   const res = await bridge.openExternalUrl(url);

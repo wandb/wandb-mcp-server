@@ -50,6 +50,7 @@ export const NormalizedMessageSchema = z.object({
 
 export const NormalizedTurnSchema = z.object({
   turnIndex: z.number(),
+  turnNumber: z.number().int().positive().nullable().optional(),
   traceId: z.string().nullable().default(null),
   spanId: z.string().nullable().default(null),
   agentName: z.string().nullable().default(null),
@@ -144,6 +145,7 @@ export interface SpanWaterfallNode {
   spanId: string;
   parentSpanId: string | null;
   traceId: string | null;
+  conversationId: string | null;
   name: string;
   kind: SpanKind;
   toolName: string | null;
@@ -424,6 +426,7 @@ export function buildSpanWaterfall(rawJsonOrObj: unknown): SpanWaterfallNode[] {
     spanId: string;
     parentSpanId: string | null;
     traceId: string | null;
+    conversationId: string | null;
     name: string;
     kind: SpanKind;
     toolName: string | null;
@@ -480,6 +483,7 @@ export function buildSpanWaterfall(rawJsonOrObj: unknown): SpanWaterfallNode[] {
       spanId,
       parentSpanId,
       traceId,
+      conversationId: typeof rec.conversation_id === "string" ? rec.conversation_id.trim() || null : null,
       name,
       kind: classifySpanKind(rec, name),
       toolName,
@@ -556,6 +560,7 @@ export function buildSpanWaterfall(rawJsonOrObj: unknown): SpanWaterfallNode[] {
       spanId: item.spanId,
       parentSpanId: item.parentSpanId,
       traceId: item.traceId,
+      conversationId: item.conversationId,
       name: item.name,
       kind: item.kind,
       toolName: item.toolName,

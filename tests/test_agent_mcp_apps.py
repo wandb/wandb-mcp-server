@@ -285,6 +285,28 @@ def test_render_agent_conversation_and_trace_preserve_exact_text_and_selected_fa
     assert sc["summary"]["turnCount"] == 2
     assert sc["summary"]["errorCount"] == 1
     assert sc["turns"][1]["isError"] is True
+    assert [turn["turnNumber"] for turn in sc["turns"]] == [1, 2]
+
+
+def test_inspector_only_numbers_turns_with_known_chronology():
+    second = {"trace_id": "trace-2", "conversation_id": "conv", "messages": []}
+    with patch.object(agent_conversation_app, "get_agent_trace", return_value=json.dumps(second)) as read:
+        trace = agent_conversation_app.render_agent_trace("acme", "support", "trace-2")
+    read.assert_called_once()
+    assert trace.content[0].text == json.dumps(second)
+    assert trace.structuredContent["turns"][0]["turnNumber"] is None
+    assert trace.structuredContent["summary"]["turnCount"] == 1
+
+    for direction, total, expected in [("asc", 3, 2), ("desc", 4, 3), ("desc", None, None), ("desc", 1, None)]:
+        raw = json.dumps({"turns": [second], "total_turns": total})
+        with patch.object(agent_conversation_app, "get_agent_conversation", return_value=raw):
+            page = agent_conversation_app.render_agent_conversation(
+                "acme", "support", "conv", offset=1, sort_direction=direction
+            )
+        assert page.content[0].text == raw
+        turn = page.structuredContent["turns"][0]
+        assert turn["turnIndex"] == 2
+        assert turn["turnNumber"] == expected
 
 
 def test_mcp_app_resources_follow_selected_tools(monkeypatch: pytest.MonkeyPatch):

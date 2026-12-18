@@ -1006,7 +1006,7 @@ function renderDrawer(): void {
     const tHead = document.createElement("div");
     tHead.className = "ali-drawer-turn-head";
     tHead.textContent = [
-      `Turn ${turn.turnIndex}`,
+      turn.turnNumber === null ? "Selected trace" : `Turn ${turn.turnNumber}`,
       turn.isError ? "Error" : null,
       turn.durationMs !== null ? formatDuration(turn.durationMs) : null,
       turn.totalTokens !== null ? `${turn.totalTokens.toLocaleString("en-US")} tok` : null,

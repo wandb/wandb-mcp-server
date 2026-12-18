@@ -16,6 +16,7 @@ import {
   getEvidenceSpanIdsSet,
   getVisibleTurns,
   reduceConversationState,
+  turnLabel,
 } from "../src/state";
 
 describe("FastMCP helper responses", () => {
@@ -166,6 +167,30 @@ describe("url-guard", () => {
 });
 
 describe("Conversation state reducer, agent failures & evidence span sync", () => {
+  it("separates the selection key from chronology and requires one matching conversation for a trace", () => {
+    const turn = { ...makeSamplePayload().turns[1]!, turnIndex: 1 };
+    const payload = makeSamplePayload({
+      mode: "trace", turns: [turn], conversationId: null, traceId: turn.traceId,
+    });
+    const state = reduceConversationState(createInitialConversationState(), { type: "loaded", payload });
+    expect(turnLabel(payload, turn)).toBe("Selected trace");
+    expect(buildConversationModelContext(state)?.structuredContent?.turn_index).toBeNull();
+    expect(buildActiveConversationForgeLink(state)).toBeNull();
+    const span = { span_id: "s", trace_id: turn.traceId, conversation_id: "conv/2" };
+    const unrelated = { span_id: "u", trace_id: "other", conversation_id: "unrelated" };
+    const link = (spans: unknown[]) => buildActiveConversationForgeLink({
+      ...state, spans: buildSpanWaterfall({ spans }),
+    });
+    expect(link([unrelated])).toBeNull();
+    expect(link([span, { ...span, span_id: "s2", conversation_id: "conflict" }])).toBeNull();
+    expect(link([unrelated, span])).toBe(
+      "https://forge.coreweave.com/agent-lens/acme/support-agent/conversations/conv%2F2/thread/turns/trace-stripe-8841",
+    );
+    const page = makeSamplePayload({ turns: [{ ...turn, turnNumber: 8 }] });
+    expect(turnLabel(page, page.turns[0]!)).toBe("Turn 8");
+    expect(buildConversationModelContext({ ...state, payload: page })?.structuredContent?.turn_index).toBe(8);
+  });
+
   it("parses real conversation_tags (tag field) and TurnFailureAttribution rows", () => {
     const tags = parseConversationTags(contractFixture.conversation_tags);
     expect(tags).toHaveLength(1);

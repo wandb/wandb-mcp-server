@@ -137,6 +137,18 @@ function defaultSelectionForPayload(
   return buildTargetFromTurn(targetTurn);
 }
 
+// Earlier v1 results used turnIndex for both selection and numbering. A
+// single trace only has a selection index, even when it has a conversation ID.
+function chronologicalNumber(payload: ConversationPayload, turn: NormalizedTurn): number | null {
+  if (turn.turnNumber !== undefined) return turn.turnNumber;
+  return payload.mode === "conversation" ? turn.turnIndex : null;
+}
+
+export function turnLabel(payload: ConversationPayload, turn: NormalizedTurn, prefix = "Turn "): string {
+  const number = chronologicalNumber(payload, turn);
+  return number === null ? "Selected trace" : prefix + number;
+}
+
 export function buildTargetFromTurn(
   turn: NormalizedTurn,
   overrideToolName?: string | null,
@@ -165,7 +177,7 @@ export function buildTargetFromTurn(
     turnIndex: turn.turnIndex,
     traceId: turn.traceId,
     spanId: detectedSpan,
-    spanName: turn.agentName ? `turn.${turn.agentName}` : `turn_${turn.turnIndex}`,
+    spanName: turn.agentName ? `turn.${turn.agentName}` : null,
     toolName: detectedTool,
     errorPreview: turn.errorMessage ? turn.errorMessage.slice(0, 280) : null,
   };
@@ -429,7 +441,7 @@ export function reduceConversationState(
         spans: action.spans,
         pendingFocusSpanId: null,
         selectedSpanId: chosenSpan ? chosenSpan.spanId : null,
-        selectedTarget: chosenSpan
+        selectedTarget: chosenSpan && state.activeTab === "spans"
           ? buildTargetFromSpan(chosenSpan, state.payload)
           : state.selectedTarget,
       };
@@ -496,6 +508,8 @@ export function reduceConversationState(
       if (!state.payload) {
         return { ...state, isSubmittingAction: false };
       }
+      const target = state.payload.turns.find((turn) => turn.turnIndex === action.turnIndex);
+      const label = target ? turnLabel(state.payload, target) : "the selected trace";
       const nextTurns = state.payload.turns.map((t) =>
         t.turnIndex === action.turnIndex
           ? { ...t, feedback: [...t.feedback, action.item] }
@@ -513,8 +527,8 @@ export function reduceConversationState(
         banner: {
           kind: "info",
           message: action.item.emoji
-            ? `Recorded ${action.item.emoji} reaction on Turn ${action.turnIndex}.`
-            : `Saved note on Turn ${action.turnIndex}.`,
+            ? `Recorded ${action.item.emoji} reaction on ${label}.`
+            : `Saved note on ${label}.`,
         },
       };
     }
@@ -564,12 +578,23 @@ export function buildActiveConversationForgeLink(state: ConversationState): stri
     return null;
   }
   const traceId = state.selectedTarget?.traceId ?? payload.traceId;
-  if (payload.conversationId && traceId) {
+  let conversationId = payload.conversationId;
+  if (payload.mode === "trace" && !conversationId) {
+    // The trace chat response lacks a conversation ID. Use only the matching
+    // spans for navigation, without changing the scope of feedback or tags.
+    for (const span of state.spans) {
+      if (!span.conversationId || !sameTraceId(span.traceId, traceId)) continue;
+      if (conversationId && span.conversationId !== conversationId) return null;
+      conversationId = span.conversationId;
+    }
+    if (!conversationId) return null;
+  }
+  if (conversationId && traceId) {
     return buildConversationTurnUrl({
       forgeUrl: payload.forgeUrl,
       entity: payload.entityName,
       project: payload.projectName,
-      conversationId: payload.conversationId,
+      conversationId,
       traceId,
       spanId: state.activeTab === "spans" ? state.selectedSpanId : null,
     });
@@ -612,7 +637,7 @@ export function buildConversationModelContext(state: ConversationState): ModelCo
     span_id: sel?.spanId ?? null,
     span_name: sel?.spanName ?? null,
     tool_name: sel?.toolName ?? null,
-    turn_index: sel?.turnIndex ?? null,
+    turn_index: selectedTurn ? chronologicalNumber(payload, selectedTurn) : null,
     error_preview: sel?.errorPreview ?? null,
     failure_id: activeFailure?.failureId ?? null,
     failure_category: activeFailure?.failureCategory ?? null,
