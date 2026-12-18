@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -106,7 +106,7 @@ Prefer dedicated tools for:
 - history: get_run_history_tool
 - artifacts: list_artifact_versions_tool, get_artifact_details_tool
 - registries: list_registries_tool, list_registry_collections_tool
-- automation/integration: list_wandb_automations_tool, list_wandb_integrations_tool
+- automation/integration: list_wandb_automations_tool (pass include_integrations=True for Slack/webhook destinations)
 
 For introspection, unmodeled fields, aliases, cross-resource nesting, or exact
 GraphQL shape, a local operator may select models-weave-graphql-compat and use
@@ -607,10 +607,39 @@ def _estimate_tokens(payload: Dict[str, Any]) -> int:
     return count_tokens_conservative(serialized)
 
 
-def _fit_collection_to_budget(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _fit_collection_to_budget(
+    payload: Dict[str, Any], cursor_at: Callable[[int], str | None] | None = None
+) -> Dict[str, Any]:
     original_has_more = bool(payload["has_more"])
     original_exhaustive = bool(payload["project_exhaustive"])
     omitted_fields: set[str] = set()
+    # Keep the requested fields by ending the page at an actual consumed edge.
+    if cursor_at and _estimate_tokens(payload) > MAX_RESPONSE_TOKENS:
+        rows = payload["items"]
+        count = len(rows)
+        while count > 1:
+            count //= 2
+            end = cursor_at(count)
+            if not end:
+                continue
+            page = dict(
+                payload,
+                items=rows[:count],
+                returned_count=count,
+                count=count,
+                has_more=True,
+                next_cursor=end,
+                project_exhaustive=False,
+                truncated=True,
+                truncation={
+                    "applied": True,
+                    "reason": "response_token_budget",
+                    "omitted_fields": [],
+                    "dropped_items": 0,
+                },
+            )
+            if _estimate_tokens(page) <= MAX_RESPONSE_TOKENS:
+                return page
     if _estimate_tokens(payload) > MAX_RESPONSE_TOKENS:
         for field in _OPTIONAL_RESPONSE_FIELDS:
             removed = False
@@ -826,6 +855,7 @@ def _collection_envelope(
     next_cursor: Optional[str] = None,
     source: str = "wandb_sdk",
     compatibility_caveat: Optional[str] = None,
+    cursor_at: Callable[[int], str | None] | None = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "source": source,
@@ -851,7 +881,7 @@ def _collection_envelope(
     }
     if compatibility_caveat:
         payload["compatibility_caveat"] = compatibility_caveat
-    return _fit_collection_to_budget(payload)
+    return _fit_collection_to_budget(payload, cursor_at)
 
 
 def _single_envelope(
@@ -1294,6 +1324,13 @@ def query_wandb(
                                 else None
                             ),
                             source="wandb_selective_read",
+                            cursor_at=lambda count: _encode_query_cursor(
+                                kind="projected",
+                                position=projected.item_cursors[count - 1],
+                                fingerprint=cursor_fingerprint,
+                            )
+                            if count <= len(projected.item_cursors) and projected.item_cursors[count - 1]
+                            else None,
                         )
                 else:
                     compatibility_caveat = "continued a bounded public-SDK compatibility page"
@@ -1355,6 +1392,11 @@ def query_wandb(
                         )
                         if has_more
                         else None
+                    ),
+                    cursor_at=lambda count: _encode_query_cursor(
+                        kind="sdk_offset",
+                        position=offset + count,
+                        fingerprint=cursor_fingerprint,
                     ),
                     compatibility_caveat=compatibility_caveat,
                 )
@@ -1491,12 +1533,29 @@ def query_wandb(
             )
         except GraphQLResponseTooLarge as exc:
             ctx.mark_error("response_too_large")
-            return _sdk_error_result(
+            result = _sdk_error_result(
                 exc,
                 resource=resource,
                 entity_name=entity_name,
                 project_name=project_name,
             )
+            retry = {
+                "entity_name": entity_name,
+                "project_name": project_name,
+                "resource": resource,
+                "run_id": run_id,
+                "sweep_id": sweep_id,
+                "report_name": report_name,
+                "filters": filters,
+                "order": order,
+                "response_mode": response_mode,
+                "cursor": cursor,
+                "limit": 1,
+            }
+            if cursor:
+                retry.update(include=include, summary_keys=summary_keys, config_keys=config_keys)
+            result["retry_arguments"] = {key: value for key, value in retry.items() if value is not None}
+            return result
         except Exception as exc:
             ctx.mark_error(f"sdk_query_failed: {type(exc).__name__}")
             return _sdk_error_result(

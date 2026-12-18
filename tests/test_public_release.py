@@ -135,10 +135,10 @@ def test_named_profiles_are_exact_contract_shortcuts():
     full = public_release.named_profile(contract, "models-weave-agents-aria")
     strict = public_release.named_profile(contract, "models-weave-agents-aria", "read-only")
 
-    assert len(default.tools) == 23
-    assert len(full.tools) == 38
+    assert len(default.tools) == 21
+    assert len(full.tools) == 35
     assert strict.read_only is True
-    assert len(strict.tools) == 34
+    assert len(strict.tools) == 31
 
 
 def test_release_version_validation_generalizes_to_future_versions(tmp_path):
@@ -325,6 +325,24 @@ def test_attestation_rejects_obsolete_profile_evidence_schema(monkeypatch, tmp_p
             tmp_path / "SHA256SUMS",
             tmp_path / "parent.json",
         )
+
+
+def test_rehearsal_binds_source_and_waivers_to_the_event_merge_commit():
+    import yaml
+
+    jobs = yaml.safe_load((REPOSITORY_ROOT / ".github/workflows/release-source.yml").read_text())["jobs"]
+    checkouts = [
+        step["with"]
+        for job in jobs.values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    policy = next(entry for entry in checkouts if entry.get("path") == "release-policy")
+    pinned = "${{ github.event_name == 'pull_request' && github.sha || "
+    assert checkouts[0]["ref"] == pinned + "inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}"
+    assert policy["ref"] == pinned + "github.ref }}"
+    assert all(entry["persist-credentials"] is False for entry in checkouts)
+    assert any('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in step.get("run", "") for step in jobs["build"]["steps"])
 
 
 def test_rehearsal_jobs_cannot_sign_or_publish():

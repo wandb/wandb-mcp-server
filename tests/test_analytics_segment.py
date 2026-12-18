@@ -542,3 +542,25 @@ class TestEndToEndIntegration:
             "max_items_bucket": "26-50",
         }
         assert "super_secret" not in str(properties)
+
+
+@pytest.mark.parametrize("privacy", ["standard", "strict"])
+def test_event_id_matches_logged_event_and_warehouse_properties(monkeypatch, privacy):
+    from uuid import UUID
+    from wandb_mcp_server.analytics import analytics_logger
+
+    monkeypatch.setenv("MCP_SEGMENT_DRY_RUN", "true")
+    monkeypatch.setenv("MCP_LOG_PRIVACY_LEVEL", privacy)
+    records = []
+    monkeypatch.setattr(analytics_logger, "info", lambda *args, extra: records.append(extra))
+    tracker = AnalyticsTracker(enabled=True)
+    for _ in range(2):
+        tracker.track_tool_call("fixture", None, "viewer", success=False, registered_tool=False)
+    forwarded = get_segment_forwarder().get_forwarded_payloads()
+    for record, payload in zip(records, forwarded, strict=True):
+        event_id = record["json_fields"]["tool_call_event_id"]
+        assert UUID(event_id).version == 4 and event_id == payload["properties"]["tool_call_event_id"]
+        assert "tool_call_event_id" not in record["labels"]
+        assert payload["properties"]["registered_tool"] is False
+        assert record["labels"]["tool_name"] == "unregistered"
+    assert len({r["json_fields"]["tool_call_event_id"] for r in records}) == 2

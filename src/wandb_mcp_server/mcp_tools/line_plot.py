@@ -325,6 +325,12 @@ def _error(code: str, message: str, **details: Any) -> CallToolResult:
 
 def _summary(payload: dict[str, Any]) -> str:
     lines = [payload["title"], f"Open in W&B: {payload['url']}"]
+    arguments = payload["arguments"]
+    lines.append(
+        "Runs " + ", ".join(arguments["run_ids"]) + " | Metrics " + ", ".join(payload["effectiveConfig"]["metrics"])
+    )
+    if arguments.get("min_step") is not None or arguments.get("max_step") is not None:
+        lines.append(f"Requested steps [{arguments.get('min_step')}, {arguments.get('max_step')}] inclusive")
     if (
         not payload["series"]
         and payload["coverage"].get("autoDiscoveredRuns")
@@ -342,7 +348,11 @@ def _summary(payload: dict[str, Any]) -> str:
             if values
             else "no finite numeric points"
         )
-        lines.append(f"{meta['title']} ({series['role']}): {len(values)} points; {stats}; {meta['legendHref']}")
+        positions = [point["x"] for point in series["historySeries"]]
+        axis_range = f", {payload['axis']['xKey']}=[{min(positions):g}, {max(positions):g}]" if positions else ""
+        lines.append(
+            f"{meta['title']} ({series['role']}): {len(values)} points; {stats}{axis_range}; {meta['legendHref']}"
+        )
     for error in payload["coverage"]["perRunErrors"]:
         lines.append(f"{error['runId']}: {error['error']}; {error['url']}")
     active_count = sum(1 for info in payload.get("runsById", {}).values() if info.get("active"))

@@ -76,6 +76,8 @@ _BASE_PROPERTY_KEYS: List[str] = [
 ]
 
 _TOOL_CALL_PROPERTY_KEYS: List[str] = [
+    "tool_call_event_id",
+    "registered_tool",
     "session_id",
     "tool_name",
     "mcp_tool_name",

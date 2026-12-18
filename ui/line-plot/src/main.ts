@@ -410,7 +410,7 @@ function bootstrap(): void {
       activeBadgeEl.hidden = true;
     }
 
-    openWandbBtn.hidden = false;
+    openWandbBtn.hidden = !host.canOpenLinks();
     toolbarEl.hidden = payload.series.length === 0;
     footerEl.hidden = false;
     mainEl.dataset.legend = payload.legend.position;

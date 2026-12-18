@@ -1,11 +1,11 @@
 [project]
 name = "wandb_mcp_server"
-version = "0.4.6"
+version = "0.4.7"
 requires-python = ">=3.11"
 dependencies = [
     "anyio>=4.14.2",
     "weave>=0.52.35,<0.54",
-    "wandb[workspaces]>=0.31.2",
+    "wandb[workspaces]>=0.32.0",
     "httpx>=0.28.1",
     "mcp[cli]>=1.30.0,<2",
     "simple-parsing>=0.1.7",
@@ -18,7 +18,7 @@ dependencies = [
     "cryptography>=50.0.2",
     # Security floors for transitive runtime dependencies.
     "certifi>=2026.11.20",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "pillow>=13.0.0",
     "urllib3>=2.8.0",
 ]

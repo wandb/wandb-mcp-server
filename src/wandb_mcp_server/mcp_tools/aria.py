@@ -5,15 +5,19 @@ schema at https://wb-agent.wandb.ai/openapi.json.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
+import os
+import re
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version as distribution_version
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
@@ -21,10 +25,12 @@ import httpx
 
 from wandb_mcp_server.api_client import WandBApiManager
 from wandb_mcp_server.admission import current_tool_deadline
+from wandb_mcp_server.mcp_tools.aria_decisions import decision_key, decision_store
 from wandb_mcp_server.config import MAX_RESPONSE_TOKENS, WB_AGENT_BASE_URL, resolve_aria_base_url
 from wandb_mcp_server.error_sanitizer import sanitize_sensitive_text, sanitize_sensitive_value
 from wandb_mcp_server.trace_utils import count_tokens_conservative
 from wandb_mcp_server.utils import get_rich_logger
+from wandb_mcp_server.wandb_urls import public_forge_aria_url
 
 logger = get_rich_logger(__name__)
 
@@ -56,6 +62,56 @@ POLL_BACKOFF_MULTIPLIERS = (1, 2, 3)
 POLL_DEADLINE_SAFETY_SECONDS = 0.5
 MIN_RETRY_AFTER_MS = 1_000
 MAX_RETRY_AFTER_MS = 30_000
+MAX_ALLOWED_NETWORK_DOMAINS = 32
+MAX_DOMAIN_LENGTH = 253
+MAX_PERMISSION_REASON_CHARS = 500
+MAX_PARALLEL_TURN_IDS = 15
+MAX_USER_PROMPT_PREVIEW_CHARS = 1_200
+MAX_TOOL_STEPS = 12
+MAX_PARALLEL_MEMBER_RESPONSE_CHARS = 6_000
+
+NetworkAccessMode = Literal["prompt", "auto_safe", "auto_public", "deny"]
+VALID_NETWORK_ACCESS_MODES: frozenset[str] = frozenset({"prompt", "auto_safe", "auto_public", "deny"})
+
+# Read-only public ML research, documentation, and package registries safe for
+# unattended `network_access_mode="auto_safe"` grants (extendable by operators
+# via comma-separated `MCP_ARIA_AUTO_SAFE_DOMAINS`).
+DEFAULT_SAFE_NETWORK_DOMAINS: frozenset[str] = frozenset(
+    {
+        "arxiv.org",
+        "export.arxiv.org",
+        "openreview.net",
+        "aclanthology.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "huggingface.co",
+        "cdn-lfs.huggingface.co",
+        "pytorch.org",
+        "docs.python.org",
+    }
+)
+_RESERVED_EXACT_DOMAINS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "metadata",
+        "metadata.google.internal",
+        "instance-data",
+    }
+)
+_RESERVED_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home",
+    ".arpa",
+    ".svc",
+    ".cluster.local",
+    ".corp",
+)
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
 _OUTBOUND_LIMITERS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 _OUTBOUND_LIMITERS_LOCK = threading.Lock()
 
@@ -119,53 +175,48 @@ ARIA_SEND_MESSAGE_TOOL_DESCRIPTION = """Start or continue an asynchronous conver
 <when_to_use>
 ARIA is W&B's own agent: it has the caller's W&B context, runs code against the
 W&B and Weave APIs, and can read and change the W&B UI. ARIA can:
-- Workspaces: create or edit saved views, filters, grouping, sorting, sections,
+- Workspaces: create/edit saved views, filters, grouping, sorting, sections,
   panels, run colours, pinned/baseline runs; describe what a workspace shows.
-- Runs: rank, compare, diff configs, find regressions and anomalies, explain
-  runtime or metric differences, read run console logs, tag/rename/move/delete
-  runs, export run tables.
-- Sweeps: create, run and analyse sweeps and parameter importance.
-- Reports: create or edit reports and verify them; PDF export.
-- Artifacts and Registry: lineage, versions, promotion, storage cleanup.
-- Weave: query traces, debug evaluations, prompts/datasets/leaderboards,
-  monitors; Agent Lens conversations and insights.
-- Automations and alerts, Launch queues, Serverless training and inference,
-  notebooks, Sandboxes, GitHub repos when the user enabled it.
-- Investigations: open-ended "why is this slow", "what regressed", "audit this
-  project" with a written analysis.
+- Runs & Sweeps: rank, compare, diff configs, find regressions, read console
+  logs, tag/rename/move/delete runs, export tables, run/analyse sweeps.
+- Reports, Artifacts & Registry: create/edit reports, PDF export, lineage,
+  versions, promotion, storage cleanup.
+- Weave & Agent Lens: query traces, debug evaluations, prompts/datasets,
+  monitors, conversations, and insights.
+- Platform & Investigations: automations, Launch, Serverless training/inference,
+  notebooks, Sandboxes, GitHub repos, and open-ended project audits.
 Earlier ARIA conversations are found with aria_list_threads.
 </when_to_use>
 
-This tool returns promptly by default because ARIA turns are asynchronous. Keep the returned turn_id. If state is queued or in_progress, call aria_get_turn until is_terminal is true; open-ended project audits and multi-step investigations routinely take 2 to 8 minutes, so do not start a duplicate ARIA thread while a turn is working. Set wait_seconds (up to 30) to wait server-side for a fast result without adding separate client sleep calls. To continue a completed conversation, call this tool again with parent_turn_id set to the previous turn_id; omit entity, project, and title for continuations.
-
-Root turns may omit both entity and project. If only project is supplied, this
-tool resolves the caller's default W&B entity before creating the turn. Passing
-a short title is recommended for new conversations; when omitted on a root
-turn, the thread is titled automatically. Results are compact by default; set
-include_turn=true only when a bounded raw ARIA turn snapshot is actually
-needed. Oversized snapshots include `_truncation` metadata.
+ARIA turns are asynchronous: keep `turn_id` and poll `aria_get_turn` until `is_terminal` is true (audits routinely take 2 to 8 minutes; do not start a duplicate thread while working). Set `wait_seconds` (up to 30) to wait server-side without client sleep calls. Continue a completed turn with `parent_turn_id` (omit `entity`, `project`, and `title`). Root turns may omit `entity`/`project` (auto-resolves default entity when only `project` is set) and auto-title when `title` is omitted. Set `include_turn=true` only when a bounded raw snapshot (`_truncation` when oversized) is needed.
 
 Parameters
 ----------
 message : str
-    A focused request for ARIA, limited to 32 KiB of UTF-8 text. Include relevant W&B entity/project names, run IDs, call IDs, URLs, metrics, time windows, and the desired output shape.
+    Focused request (up to 32 KiB UTF-8) with relevant entity/project, IDs, metrics, windows, and output shape.
 entity : str, optional
-    W&B entity for a new conversation, up to 512 characters. Omit to let ARIA use the account default. Must be omitted for continuations.
+    W&B entity for a new conversation (<= 512 chars). Omit on continuations.
 project : str, optional
-    W&B project for a new conversation, up to 512 characters. Omit to let ARIA use the default. Must be omitted for continuations.
+    W&B project for a new conversation (<= 512 chars). Omit on continuations.
 title : str, optional
-    Optional for a new conversation (omit with parent_turn_id): a short descriptive name for this conversation, up to 255 characters, shown in aria_list_threads and the ARIA thread list in the W&B UI. When omitted on a new conversation, ARIA titles the thread automatically.
+    Short name for a new conversation (<= 255 chars; omit with `parent_turn_id`).
 parent_turn_id : str, optional
-    Completed ARIA turn to continue, up to 512 characters. Use the exact turn_id returned by the prior call.
+    Completed `turn_id` to continue (<= 512 chars).
 wait_seconds : int
-    Seconds to poll before returning, from 0 to 30. Default 0 returns the initial asynchronous handle immediately.
+    Seconds to poll server-side before returning (0-30, default 0).
 include_turn : bool
-    Include a bounded raw turn snapshot. Oversized data is truncated with metadata. Default false avoids very large responses.
+    Include bounded raw turn snapshot (default false).
+allowed_network_domains : list[str], optional
+    Public DNS hostnames (e.g. `["arxiv.org"]`) added to ARIA's sandbox egress allowlist; merged with parent grants on continuations.
+network_access_mode : {"prompt", "auto_safe", "auto_public", "deny"}, optional
+    Narrows the operator's outbound-network policy. Polling never resolves permissions.
+permission_decision : {"grant", "offline"}, optional
+    Explicit decision for the displayed parent turn. Grant requires its requested domains.
 
 Returns
 -------
 dict
-    Compact state, progress, scope, turn/thread handles, latest assistant response, and next action. Errors use the MCP error state with a JSON payload and never include the W&B token.
+    Compact state, progress, scope, turn/thread handles, latest response, and next action. Errors use the MCP error state and never include the W&B token.
 """
 
 ARIA_GET_TURN_TOOL_DESCRIPTION = """Get the current state and result of an asynchronous ARIA turn.
@@ -179,7 +230,7 @@ working.
 
 With wait_seconds=0 this performs one poll; with 1-30 it polls server-side for that bounded interval and returns early if the turn completes, errors, or is cancelled. Do not insert separate sleep or wait tool calls between polls because wait_seconds=30 already waits server-side. Open-ended ARIA investigations routinely run 2 to 8 minutes, and individual sandbox scripts or final synthesis passes can run 30 to 90 seconds without changing message_count or tool_call_record_count; treat unchanged counters as active work rather than a hang, reuse the same turn_id until is_terminal is true, and do not start a duplicate ARIA thread while state is queued or in_progress. In-progress results include a phase, meaningful status text, elapsed_seconds when available, message/tool counts, and latest tool activity, plus a suggested poll interval.
 
-When state is completed, latest_response contains ARIA's newest assistant answer. Continue the conversation with aria_send_message(parent_turn_id=turn_id). When state is errored, inspect error_info. A transport/service error uses the MCP error state and keeps turn_id in its JSON payload so this tool can be retried safely. Results are compact by default; set include_turn=true only for a bounded raw snapshot, which may contain `_truncation` metadata.
+When state is completed, check progress.phase: if "awaiting_permission" or "awaiting_user_input", ARIA paused on permission_requests or agent_questions and can be resumed from saved workspace state via aria_send_message(parent_turn_id=turn_id, ...). Otherwise latest_response contains ARIA's answer. When state is errored, inspect error_info. A transport/service error uses the MCP error state and keeps turn_id in its JSON payload so this tool can be retried safely. Results are compact by default; set include_turn=true only for a bounded raw snapshot, which may contain `_truncation` metadata.
 
 Parameters
 ----------
@@ -189,11 +240,15 @@ wait_seconds : int
     Seconds to poll before returning, from 0 to 30. Default 0 performs one status request.
 include_turn : bool
     Include a bounded raw turn snapshot. Oversized data is truncated with metadata. Default false avoids very large responses.
+network_access_mode : {"prompt", "auto_safe", "auto_public", "deny"}, optional
+    Compatibility argument. Polling only reads progress. Resolve permissions with an explicit aria_send_message decision.
+parallel_turn_ids : list[str], optional
+    Optional additional ARIA turn_ids (up to 15) spawned for parallel asynchronous sub-agent tasks; polls `[turn_id, *parallel_turn_ids]` concurrently within `wait_seconds` and adds `parallel_turns` plus `parallel_summary`.
 
 Returns
 -------
 dict
-    Compact current state, progress, latest response, and continuation/poll guidance, or a native MCP error containing JSON details.
+    Compact current state, progress, latest response, optional parallel sub-agent statuses, and continuation/poll guidance, or a native MCP error containing JSON details.
 """
 
 ARIA_LIST_THREADS_TOOL_DESCRIPTION = """Find the caller's previous ARIA conversations (their chat history with ARIA, the W&B agent), most recently active first.
@@ -1234,6 +1289,167 @@ def _resolve_tool_name(tool_calls: list[Any], record: Dict[str, Any]) -> Optiona
     return None
 
 
+def _normalize_public_domain(raw_domain: Any) -> Optional[str]:
+    """Validate and canonicalize one public DNS hostname, rejecting IP literals and internal zones."""
+    if not isinstance(raw_domain, str):
+        return None
+    candidate = raw_domain.strip().rstrip(".")
+    if not candidate or len(candidate) > MAX_DOMAIN_LENGTH:
+        return None
+    if any(ch in candidate for ch in ("/", ":", "@", "?", "#", "*", "\\", " ", "\t", "\r", "\n")):
+        return None
+    try:
+        ascii_host = candidate.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    if not ascii_host or len(ascii_host) > MAX_DOMAIN_LENGTH:
+        return None
+    if ascii_host in _RESERVED_EXACT_DOMAINS or ascii_host.endswith(_RESERVED_DOMAIN_SUFFIXES):
+        return None
+    try:
+        ipaddress.ip_address(ascii_host.strip("[]"))
+        return None
+    except ValueError:
+        pass
+    labels = ascii_host.split(".")
+    if len(labels) < 2:
+        return None
+    if labels[-1].isdigit():
+        return None
+    for label in labels:
+        if not _DOMAIN_LABEL_RE.fullmatch(label):
+            return None
+    return ascii_host
+
+
+def normalize_allowed_network_domains(raw_domains: Optional[Sequence[str]]) -> Optional[List[str]]:
+    """Validate caller-supplied `allowed_network_domains`, raising `AriaAPIError` on invalid input."""
+    if raw_domains is None:
+        return None
+    if isinstance(raw_domains, (str, bytes)) or not isinstance(raw_domains, Sequence):
+        raise AriaAPIError(
+            "invalid_request",
+            "allowed_network_domains must be a list of public DNS hostnames.",
+            retryable=False,
+        )
+    if len(raw_domains) > MAX_ALLOWED_NETWORK_DOMAINS:
+        raise AriaAPIError(
+            "invalid_request",
+            f"allowed_network_domains may include at most {MAX_ALLOWED_NETWORK_DOMAINS} hostnames.",
+            retryable=False,
+        )
+    deduped: List[str] = []
+    seen: set[str] = set()
+    for item in raw_domains:
+        normalized = _normalize_public_domain(item)
+        if normalized is None:
+            raise AriaAPIError(
+                "invalid_request",
+                "Each entry in allowed_network_domains must be a valid public DNS hostname "
+                "(no schemes, ports, paths, wildcards, IP literals, or internal domains).",
+                retryable=False,
+            )
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(normalized)
+    return deduped
+
+
+def _resolve_network_access_mode(explicit_mode: Optional[str]) -> NetworkAccessMode:
+    levels: tuple[NetworkAccessMode, ...] = ("deny", "prompt", "auto_safe", "auto_public")
+    operator = (os.getenv("MCP_ARIA_NETWORK_ACCESS_MODE") or "prompt").strip().lower()
+    if operator not in levels:
+        raise AriaAPIError("configuration_error", "Invalid operator network policy", retryable=False)
+    if explicit_mode is None:
+        return levels[levels.index(operator)]
+    if explicit_mode not in levels:
+        raise AriaAPIError("invalid_request", "Invalid network access mode", retryable=False)
+    return levels[min(levels.index(operator), levels.index(explicit_mode))]
+
+
+def _configured_safe_network_domains() -> frozenset[str]:
+    extra_raw = os.environ.get("MCP_ARIA_AUTO_SAFE_DOMAINS") or ""
+    if not extra_raw.strip():
+        return DEFAULT_SAFE_NETWORK_DOMAINS
+    merged = set(DEFAULT_SAFE_NETWORK_DOMAINS)
+    for token in extra_raw.split(","):
+        normalized = _normalize_public_domain(token)
+        if normalized is not None:
+            merged.add(normalized)
+    return frozenset(merged)
+
+
+def _turn_allowed_network_domains(turn: Dict[str, Any]) -> List[str]:
+    perms = turn.get("permissions")
+    if not isinstance(perms, dict):
+        return []
+    raw_list = perms.get("allowed_network_domains")
+    if not isinstance(raw_list, list):
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        norm = _normalize_public_domain(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _inspect_permission_requests(turn: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize ARIA `permission_requests` and partition valid vs rejected domains."""
+    raw_reqs = turn.get("permission_requests")
+    if not isinstance(raw_reqs, list) or not raw_reqs:
+        return {
+            "has_requests": False,
+            "all_network_access": False,
+            "valid_domains": [],
+            "rejected_domains": [],
+            "reasons": [],
+        }
+    valid_domains: List[str] = []
+    seen_valid: set[str] = set()
+    rejected_domains: List[str] = []
+    reasons: List[str] = []
+    all_network_access = True
+
+    for item in raw_reqs:
+        if not isinstance(item, dict):
+            all_network_access = False
+            continue
+        if item.get("type") != "network_access":
+            all_network_access = False
+            continue
+        reason = item.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            bounded_reason = sanitize_sensitive_text(reason.strip(), max_chars=MAX_PERMISSION_REASON_CHARS)
+            if bounded_reason and bounded_reason not in reasons:
+                reasons.append(bounded_reason)
+        domains = item.get("domains")
+        if isinstance(domains, list):
+            for dom in domains[:MAX_ALLOWED_NETWORK_DOMAINS]:
+                norm = _normalize_public_domain(dom)
+                if norm is not None:
+                    if norm not in seen_valid:
+                        seen_valid.add(norm)
+                        valid_domains.append(norm)
+                elif isinstance(dom, str) and dom.strip():
+                    rejected_domains.append(sanitize_sensitive_text(dom.strip(), max_chars=128))
+
+    return {
+        "has_requests": True,
+        "all_network_access": all_network_access and bool(valid_domains or rejected_domains),
+        "valid_domains": valid_domains,
+        "rejected_domains": rejected_domains,
+        "reasons": reasons,
+    }
+
+
+def _has_agent_questions(turn: Dict[str, Any]) -> bool:
+    questions = turn.get("agent_questions")
+    return isinstance(questions, list) and len(questions) > 0
+
+
 def _progress_summary(turn: Dict[str, Any], *, poll_error: Optional[AriaAPIError] = None) -> Dict[str, Any]:
     messages = turn.get("messages")
     tool_calls = turn.get("tool_calls")
@@ -1310,7 +1526,30 @@ def _progress_summary(turn: Dict[str, Any], *, poll_error: Optional[AriaAPIError
     elif state == "in_progress":
         summary.update(phase="working", status_text="ARIA is working on the turn.")
     elif state == "completed":
-        summary.update(phase="completed", status_text="ARIA completed the turn.")
+        perm_info = _inspect_permission_requests(turn)
+        if perm_info["has_requests"]:
+            domain_label = ", ".join(perm_info["valid_domains"])
+            detail = f" to {domain_label}" if domain_label else ""
+            summary.update(
+                phase="awaiting_permission",
+                requires_permission=True,
+                status_text=(
+                    f"ARIA paused to request outbound network access{detail} "
+                    "before finishing; saved workspace state is preserved."
+                ),
+            )
+            if perm_info["valid_domains"]:
+                summary["requested_network_domains"] = perm_info["valid_domains"]
+            if perm_info["rejected_domains"]:
+                summary["rejected_network_domains"] = perm_info["rejected_domains"]
+        elif _has_agent_questions(turn):
+            summary.update(
+                phase="awaiting_user_input",
+                requires_user_input=True,
+                status_text="ARIA paused with follow-up question(s) in agent_questions.",
+            )
+        else:
+            summary.update(phase="completed", status_text="ARIA completed the turn.")
     elif state == "errored":
         summary.update(phase="errored", status_text="ARIA stopped with an execution error.")
     elif state == "cancelled":
@@ -1318,6 +1557,64 @@ def _progress_summary(turn: Dict[str, Any], *, poll_error: Optional[AriaAPIError
     else:
         summary.update(phase=state, status_text=f"ARIA reported state '{state}'.")
     return summary
+
+
+def _extract_user_prompt_text(turn: Dict[str, Any]) -> Optional[str]:
+    """Extract a bounded, sanitized plain-text user prompt from a turn snapshot."""
+    raw = turn.get("user_prompt")
+    if isinstance(raw, str) and raw.strip():
+        return sanitize_sensitive_text(raw.strip(), max_chars=MAX_USER_PROMPT_PREVIEW_CHARS)
+    if isinstance(raw, list):
+        parts: List[str] = []
+        for item in raw[:20]:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+        if parts:
+            return sanitize_sensitive_text("\n\n".join(parts), max_chars=MAX_USER_PROMPT_PREVIEW_CHARS)
+    return None
+
+
+def _extract_tool_steps(turn: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Pair recent tool invocations and responses into compact, zero-output UI activity steps."""
+    tool_calls = turn.get("tool_calls")
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return []
+    steps_by_id: Dict[str, Dict[str, Any]] = {}
+    ordered_steps: List[Dict[str, Any]] = []
+    for idx, record in enumerate(tool_calls[-MAX_PROGRESS_TOOL_RECORDS:]):
+        if not isinstance(record, dict):
+            continue
+        raw_call_id = record.get("call_id")
+        call_id = raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else f"step-{idx}"
+        rec_type = record.get("type")
+        resolved_name = _resolve_tool_name(tool_calls, record) or "tool"
+        safe_name = sanitize_sensitive_text(resolved_name, max_chars=80)
+        ts = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
+
+        existing = steps_by_id.get(call_id)
+        if existing is None:
+            existing = {
+                "call_id": sanitize_sensitive_text(call_id, max_chars=80),
+                "name": safe_name,
+                "status": "running",
+            }
+            if ts:
+                existing["started_at"] = ts
+            steps_by_id[call_id] = existing
+            ordered_steps.append(existing)
+        elif existing.get("name") == "tool" and safe_name != "tool":
+            existing["name"] = safe_name
+
+        if rec_type == "response":
+            existing["status"] = "recovered_error" if _tool_response_has_error(record) else "ok"
+            if ts:
+                existing["ended_at"] = ts
+        elif ts and "started_at" not in existing:
+            existing["started_at"] = ts
+
+    return ordered_steps[-MAX_TOOL_STEPS:]
 
 
 def _turn_result(
@@ -1329,8 +1626,31 @@ def _turn_result(
     state = str(turn["state"])
     turn_id = str(turn["id"])
     is_terminal = state in TERMINAL_STATES
+    perm_info = _inspect_permission_requests(turn) if state == "completed" else None
+    has_questions = _has_agent_questions(turn) if state == "completed" else False
 
-    if state == "completed":
+    if state == "completed" and perm_info and perm_info["has_requests"]:
+        valid_domains = perm_info["valid_domains"]
+        if valid_domains:
+            domains_json = json.dumps(valid_domains)
+            next_action = (
+                f"Ask the user whether to grant {domains_json} or continue offline. "
+                f"Use aria_send_message with parent_turn_id='{turn_id}', permission_decision='grant' "
+                f"with allowed_network_domains={domains_json} narrowed to the approved domains, or permission_decision='offline'."
+            )
+        else:
+            next_action = (
+                "ARIA requested a permission that cannot be granted automatically (non-public or "
+                "unsupported target). Inspect permission_requests and continue via aria_send_message "
+                f"with parent_turn_id='{turn_id}' instructing ARIA how to proceed offline."
+            )
+    elif state == "completed" and has_questions:
+        next_action = (
+            "ARIA paused with follow-up question(s) in agent_questions. Confirm the answer with "
+            f"the user (or answer from authorized task context) and call aria_send_message with "
+            f"parent_turn_id='{turn_id}'."
+        )
+    elif state == "completed":
         next_action = (
             "Use latest_response as ARIA's answer. To continue this conversation, "
             "call aria_send_message with parent_turn_id set to this turn_id."
@@ -1384,6 +1704,25 @@ def _turn_result(
         "progress": _progress_summary(turn, poll_error=poll_error),
         "next_action": next_action,
     }
+    active_domains = _turn_allowed_network_domains(turn)
+    if active_domains:
+        result["active_allowed_network_domains"] = active_domains
+    user_prompt_text = _extract_user_prompt_text(turn)
+    if user_prompt_text:
+        result["user_prompt"] = user_prompt_text
+    raw_title = turn.get("title")
+    if isinstance(raw_title, str) and raw_title.strip():
+        result["title"] = sanitize_sensitive_text(raw_title.strip(), max_chars=MAX_THREAD_TITLE_LENGTH)
+    tool_steps = _extract_tool_steps(turn)
+    if tool_steps:
+        result["tool_steps"] = tool_steps
+    bounded_thread_id = _bounded_identifier(turn.get("thread_id"))
+    if bounded_thread_id:
+        result["forge_url"] = public_forge_aria_url(bounded_thread_id)
+    if perm_info and perm_info["has_requests"]:
+        result["requires_permission"] = True
+    elif has_questions:
+        result["requires_user_input"] = True
     if include_turn:
         result["turn"] = turn
     return result
@@ -1451,6 +1790,99 @@ async def _apply_root_thread_title(
     return {"title": fallback_title}
 
 
+def _merge_domain_lists(existing: Sequence[str], added: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in (*existing, *added):
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    if len(out) > MAX_ALLOWED_NETWORK_DOMAINS:
+        raise AriaAPIError(
+            "invalid_request",
+            f"Combined allowed_network_domains exceeds {MAX_ALLOWED_NETWORK_DOMAINS} hostnames.",
+            retryable=False,
+        )
+    return out
+
+
+async def _recover_permission_child(
+    client: httpx.AsyncClient, parent: Dict[str, Any], key: str
+) -> Dict[str, Any] | None:
+    thread_id = _bounded_identifier(parent.get("thread_id"))
+    parent_id = parent["id"]
+    if not thread_id:
+        return None
+    marker = {"type": "wandb_mcp_permission_decision", "receipt": key}
+    for offset in range(0, 4 * MAX_LIST_LIMIT, MAX_LIST_LIMIT):
+        _, turns = await _request_json(
+            client,
+            "GET",
+            f"/api/v1/threads/{quote(thread_id, safe='')}/turns",
+            params={
+                "field_set": "metadata",
+                "sort_by": "created_at",
+                "sort_desc": "true",
+                "limit": MAX_LIST_LIMIT,
+                "offset": offset,
+            },
+        )
+        if not isinstance(turns, list):
+            return None
+        for candidate in turns:
+            if not isinstance(candidate, dict) or candidate.get("parent_turn_id") != parent_id:
+                continue
+            child_id = _bounded_identifier(candidate.get("id"))
+            if child_id:
+                child = await _fetch_turn(client, child_id)
+                if (
+                    child.get("parent_turn_id") == parent_id
+                    and child.get("thread_id") == thread_id
+                    and isinstance(child.get("user_prompt"), list)
+                    and marker in child["user_prompt"]
+                ):
+                    return child
+        if len(turns) < MAX_LIST_LIMIT or any(isinstance(row, dict) and row.get("id") == parent_id for row in turns):
+            break
+    return None
+
+
+async def _submit_permission_decision(
+    client: httpx.AsyncClient, parent: Dict[str, Any], payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    """A lost create response leaves the claim reserved. Subsequent calls only read."""
+    key = decision_key(str(client.base_url), str(parent["id"]))
+    try:
+        store = decision_store()
+        reserved = await asyncio.to_thread(store.reserve, key)
+        known = None if reserved else await asyncio.to_thread(store.child, key)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        raise AriaAPIError(
+            "decision_store_unavailable", "Permission decision storage is unavailable.", retryable=False
+        ) from exc
+    if not reserved:
+        if known:
+            child = await _fetch_turn(client, known)
+            if child.get("parent_turn_id") == parent["id"] and child.get("thread_id") == parent["thread_id"]:
+                return child
+            raise AriaAPIError("invalid_response", "Stored continuation does not match the parent.", retryable=False)
+        turn = await _recover_permission_child(client, parent, key)
+        if turn is None:
+            raise AriaAPIError(
+                "decision_pending",
+                "A decision was already submitted for this parent. Refresh its thread to recover the result.",
+                retryable=False,
+            )
+    else:
+        payload["user_prompt"].append({"type": "wandb_mcp_permission_decision", "receipt": key})
+        turn = await _request_turn(client, "POST", "/api/v1/turns", payload=payload)
+    try:
+        await asyncio.to_thread(store.complete, key, turn["id"])
+    except (OSError, RuntimeError, sqlite3.Error):
+        logger.warning("ARIA permission continuation confirmed; receipt completion unavailable")
+    return turn
+
+
 async def send_aria_message(
     message: str,
     entity: Optional[str] = None,
@@ -1459,7 +1891,11 @@ async def send_aria_message(
     wait_seconds: int = 0,
     include_turn: bool = False,
     title: Optional[str] = None,
+    allowed_network_domains: Optional[Sequence[str]] = None,
+    network_access_mode: Optional[NetworkAccessMode] = None,
+    permission_decision: Optional[Literal["grant", "offline"]] = None,
     *,
+    ctx: Any = None,
     api_key: Optional[str] = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> Dict[str, Any]:
@@ -1474,6 +1910,15 @@ async def send_aria_message(
             max_bytes=MAX_MESSAGE_BYTES,
         )
         _validate_wait_seconds(wait_seconds)
+        normalized_domains = normalize_allowed_network_domains(allowed_network_domains)
+        resolved_access_mode = _resolve_network_access_mode(network_access_mode)
+        if permission_decision is not None and (not parent_turn_id or permission_decision not in ("grant", "offline")):
+            raise AriaAPIError("invalid_request", "A permission decision requires its parent turn.", retryable=False)
+        if normalized_domains and resolved_access_mode == "deny":
+            raise AriaAPIError("permission_denied", "Outbound network access is disabled.", retryable=False)
+        safe_only = "auto_safe" in (resolved_access_mode, _resolve_network_access_mode(None))
+        if normalized_domains and safe_only and not set(normalized_domains) <= _configured_safe_network_domains():
+            raise AriaAPIError("permission_denied", "Requested domains exceed the operator allowlist.", retryable=False)
 
         if entity is not None:
             entity = _normalize_bounded_string(
@@ -1523,6 +1968,37 @@ async def send_aria_message(
         if client is None:
             client = _new_http_client(resolved_api_key)
 
+        parent_snapshot = await _fetch_turn(client, parent_turn_id) if parent_turn_id else None
+        effective_domains = normalized_domains
+        if parent_snapshot is not None:
+            pending = _inspect_permission_requests(parent_snapshot)
+            if pending["has_requests"] and permission_decision is None:
+                raise AriaAPIError(
+                    "decision_required", "Choose grant or offline for this parent turn.", retryable=False
+                )
+            if permission_decision is not None:
+                if not pending["has_requests"] or parent_snapshot.get("state") != "completed":
+                    raise AriaAPIError(
+                        "invalid_request", "The parent has no pending permission decision.", retryable=False
+                    )
+                if permission_decision == "grant" and (
+                    not pending["all_network_access"]
+                    or not normalized_domains
+                    or not set(normalized_domains) <= set(pending["valid_domains"])
+                ):
+                    raise AriaAPIError(
+                        "permission_denied", "Choose only network domains requested by this turn.", retryable=False
+                    )
+                if permission_decision == "offline" and normalized_domains:
+                    raise AriaAPIError(
+                        "invalid_request", "An offline decision cannot include domains.", retryable=False
+                    )
+            inherited = _turn_allowed_network_domains(parent_snapshot)
+            if safe_only:
+                inherited = [domain for domain in inherited if domain in _configured_safe_network_domains()]
+            effective_domains = _merge_domain_lists(inherited, normalized_domains or [])
+        if resolved_access_mode == "deny" or permission_decision == "offline":
+            effective_domains = []
         payload: Dict[str, Any] = {
             "user_prompt": [{"type": "text", "text": message}, dict(ARIA_CLIENT_PROMPT_PART)],
         }
@@ -1533,6 +2009,8 @@ async def send_aria_message(
                 payload["entity"] = entity
             if project is not None:
                 payload["project"] = project
+        if effective_domains is not None:
+            payload["permissions"] = {"allow_all_network_egress": False, "allowed_network_domains": effective_domains}
 
         logger.info(
             "Submitting ARIA turn: continuation=%s scoped=%s wait=%ss",
@@ -1540,7 +2018,10 @@ async def send_aria_message(
             entity is not None or project is not None,
             wait_seconds,
         )
-        turn = await _request_turn(client, "POST", "/api/v1/turns", payload=payload)
+        if permission_decision and parent_snapshot:
+            turn = await _submit_permission_decision(client, parent_snapshot, payload)
+        else:
+            turn = await _request_turn(client, "POST", "/api/v1/turns", payload=payload)
         title_fields: Dict[str, str] = {}
         if parent_turn_id is None:
             title_fields = await _apply_root_thread_title(
@@ -1558,9 +2039,8 @@ async def send_aria_message(
             )
         except AriaAPIError as exc:
             # The non-idempotent POST was confirmed and returned a durable
-            # handle. A later GET failure must never erase that handle or imply
-            # that the submission outcome is unknown: the caller can safely
-            # resume polling the same turn instead of creating duplicate work.
+            # handle. A later GET/continuation failure must never erase that
+            # handle or imply that the submission outcome is unknown.
             result = exc.as_result(turn_id=str(turn["id"]), operation="get")
             result.update(title_fields)
             return _finalize_result(
@@ -1584,42 +2064,214 @@ async def send_aria_message(
             await client.aclose()
 
 
+def _normalize_parallel_turn_ids(
+    primary_turn_id: str,
+    parallel_turn_ids: Optional[Sequence[str]],
+) -> List[str]:
+    if parallel_turn_ids is None:
+        return []
+    if isinstance(parallel_turn_ids, (str, bytes)) or not isinstance(parallel_turn_ids, Sequence):
+        raise AriaAPIError(
+            "invalid_request",
+            f"parallel_turn_ids must be a list of up to {MAX_PARALLEL_TURN_IDS} turn_id strings.",
+            retryable=False,
+        )
+    if len(parallel_turn_ids) > MAX_PARALLEL_TURN_IDS:
+        raise AriaAPIError(
+            "invalid_request",
+            f"parallel_turn_ids may contain at most {MAX_PARALLEL_TURN_IDS} additional turn_ids.",
+            retryable=False,
+        )
+    deduped: List[str] = []
+    seen: set[str] = {primary_turn_id}
+    for item in parallel_turn_ids:
+        normalized = _normalize_bounded_string(
+            item,
+            name="parallel_turn_ids item",
+            max_length=MAX_IDENTIFIER_LENGTH,
+        )
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(normalized)
+    return deduped
+
+
+async def _poll_and_build_turn_entry(
+    client: httpx.AsyncClient,
+    target_turn_id: str,
+    *,
+    wait_seconds: int,
+    wait_deadline: float,
+    include_turn: bool,
+) -> Dict[str, Any]:
+    turn = await _fetch_turn(client, target_turn_id)
+    remaining_wait = max(0, min(wait_seconds, math.ceil(wait_deadline - time.monotonic())))
+    turn, poll_error = await _poll_turn_with_status(
+        client,
+        turn,
+        remaining_wait,
+        confirmed_get=True,
+    )
+    return _turn_result(turn, include_turn=include_turn, poll_error=poll_error)
+
+
+def _summarize_parallel_turns(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    completed_count = 0
+    active_count = 0
+    awaiting_permission_count = 0
+    awaiting_user_input_count = 0
+    errored_count = 0
+    cancelled_count = 0
+    for item in items:
+        if item.get("ok") is False or item.get("state") == "errored":
+            errored_count += 1
+        elif item.get("state") == "cancelled":
+            cancelled_count += 1
+        elif not item.get("is_terminal", False):
+            active_count += 1
+        elif item.get("requires_permission"):
+            awaiting_permission_count += 1
+        elif item.get("requires_user_input"):
+            awaiting_user_input_count += 1
+        else:
+            completed_count += 1
+
+    return {
+        "total_count": len(items),
+        "completed_count": completed_count,
+        "active_count": active_count,
+        "awaiting_permission_count": awaiting_permission_count,
+        "awaiting_user_input_count": awaiting_user_input_count,
+        "errored_count": errored_count,
+        "cancelled_count": cancelled_count,
+        "all_terminal": active_count == 0,
+    }
+
+
 async def get_aria_turn(
     turn_id: str,
     wait_seconds: int = 0,
     include_turn: bool = False,
+    network_access_mode: Optional[NetworkAccessMode] = None,
+    parallel_turn_ids: Optional[Sequence[str]] = None,
     *,
+    ctx: Any = None,
+    allow_writes: bool = False,
     api_key: Optional[str] = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> Dict[str, Any]:
-    """Fetch an ARIA turn and optionally poll until terminal or a short deadline."""
+    """Fetch one ARIA turn (or concurrently poll parallel sub-agent turns) within a bounded deadline."""
     owns_client = client is None
     resolved_api_key: Optional[str] = None
+    active_turn_id: Optional[str] = None
     try:
         turn_id = _normalize_bounded_string(
             turn_id,
             name="turn_id",
             max_length=MAX_IDENTIFIER_LENGTH,
         )
+        active_turn_id = turn_id
         _validate_wait_seconds(wait_seconds)
+        extra_turn_ids = _normalize_parallel_turn_ids(turn_id, parallel_turn_ids)
+        has_parallel_request = parallel_turn_ids is not None and len(parallel_turn_ids) > 0
         resolved_api_key = _resolve_api_key(api_key)
         if client is None:
             client = _new_http_client(resolved_api_key)
 
-        turn = await _fetch_turn(client, turn_id)
-        turn, poll_error = await _poll_turn_with_status(
-            client,
-            turn,
-            wait_seconds,
-            confirmed_get=True,
-        )
+        wait_deadline = time.monotonic() + wait_seconds
+        if not has_parallel_request:
+            single_entry = await _poll_and_build_turn_entry(
+                client,
+                turn_id,
+                wait_seconds=wait_seconds,
+                wait_deadline=wait_deadline,
+                include_turn=include_turn,
+            )
+            return _finalize_result(
+                single_entry,
+                extra_secrets=(resolved_api_key,),
+            )
+
+        all_turn_ids = [turn_id, *extra_turn_ids]
+
+        async def _poll_member(tid: str) -> Dict[str, Any]:
+            try:
+                return await _poll_and_build_turn_entry(
+                    client,
+                    tid,
+                    wait_seconds=wait_seconds,
+                    wait_deadline=wait_deadline,
+                    include_turn=include_turn and len(all_turn_ids) <= 2,
+                )
+            except AriaAPIError as exc:
+                err_entry = exc.as_result(turn_id=tid, operation="get")
+                err_entry.setdefault("is_terminal", not exc.retryable)
+                err_entry.setdefault("state", "errored" if not exc.retryable else "in_progress")
+                return err_entry
+
+        polled_entries = list(await asyncio.gather(*(_poll_member(tid) for tid in all_turn_ids)))
+        primary_entry = polled_entries[0]
+        if primary_entry.get("ok") is False and all(item.get("ok") is False for item in polled_entries):
+            return _finalize_result(
+                primary_entry,
+                extra_secrets=(resolved_api_key,),
+            )
+
+        compact_members: List[Dict[str, Any]] = []
+        for entry in polled_entries:
+            member = dict(entry)
+            if len(all_turn_ids) > 2 and isinstance(member.get("latest_response"), str):
+                resp_text = member["latest_response"]
+                if len(resp_text) > MAX_PARALLEL_MEMBER_RESPONSE_CHARS:
+                    member["latest_response"] = (
+                        f"{resp_text[:MAX_PARALLEL_MEMBER_RESPONSE_CHARS].rstrip()}\n\n...[truncated in parallel batch; poll individual turn_id for full text]"
+                    )
+            compact_members.append(member)
+
+        summary = _summarize_parallel_turns(compact_members)
+        result = dict(primary_entry)
+        result["ok"] = True
+        result["parallel_turns"] = compact_members
+        result["parallel_summary"] = summary
+
+        if not summary["all_terminal"]:
+            sibling_waits = [
+                int(item["poll_after_seconds"])
+                for item in compact_members
+                if isinstance(item.get("poll_after_seconds"), int) and item["poll_after_seconds"] > 0
+            ]
+            result["poll_after_seconds"] = min(sibling_waits) if sibling_waits else 2
+            active_ids = [
+                str(item.get("turn_id"))
+                for item in compact_members
+                if not item.get("is_terminal", False) and isinstance(item.get("turn_id"), str)
+            ]
+            result["next_action"] = (
+                f"{summary['active_count']} of {summary['total_count']} parallel ARIA turns are still running "
+                f"({json.dumps(active_ids)}). Call aria_get_turn again with turn_id={json.dumps(active_ids[0])}, "
+                f"parallel_turn_ids={json.dumps(active_ids[1:])}, and wait_seconds up to 30."
+            )
+        elif summary["awaiting_permission_count"] > 0:
+            paused_ids = [
+                str(item.get("turn_id"))
+                for item in compact_members
+                if item.get("requires_permission") and isinstance(item.get("turn_id"), str)
+            ]
+            result["next_action"] = (
+                f"{summary['awaiting_permission_count']} parallel ARIA turn(s) paused on permission_requests "
+                f"({json.dumps(paused_ids)}). Inspect parallel_turns and continue each via aria_send_message "
+                "with parent_turn_id and allowed_network_domains (or decline offline)."
+            )
+
         return _finalize_result(
-            _turn_result(turn, include_turn=include_turn, poll_error=poll_error),
+            result,
             extra_secrets=(resolved_api_key,),
         )
     except AriaAPIError as exc:
         logger.warning("ARIA get failed: %s", exc.error_type)
-        safe_turn_id = turn_id if isinstance(turn_id, str) and len(turn_id) <= MAX_IDENTIFIER_LENGTH else None
+        safe_turn_id = (
+            active_turn_id if isinstance(active_turn_id, str) and len(active_turn_id) <= MAX_IDENTIFIER_LENGTH else None
+        )
         return _finalize_result(
             exc.as_result(turn_id=safe_turn_id, operation="get"),
             extra_secrets=(resolved_api_key,) if resolved_api_key else (),
@@ -1668,6 +2320,7 @@ def _thread_summary(thread: Any) -> Dict[str, Any]:
         "visibility": thread.get("visibility"),
         "created_at": thread.get("created_at"),
         "last_turn_created_at": thread.get("last_turn_created_at"),
+        "forge_url": public_forge_aria_url(thread["id"]),
     }
 
 

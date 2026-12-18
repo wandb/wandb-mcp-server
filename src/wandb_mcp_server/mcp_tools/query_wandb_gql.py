@@ -689,13 +689,14 @@ def _set_pagination_extension(
     }
 
 
-def _response_too_large(message: str) -> dict[str, Any]:
+def _response_too_large(message: str, *, pageable: bool = False) -> dict[str, Any]:
     _mark_graphql_failure()
     return {
         "errors": [
             {
                 "error": "response_too_large",
                 "message": message,
+                **({"retry_overrides": {"max_items": 1, "items_per_page": 1}} if pageable else {}),
             }
         ]
     }
@@ -958,7 +959,17 @@ def query_paginated_wandb_gql(
             raise_if_tool_deadline_exceeded()
             api = get_wandb_api()
             raise_if_tool_deadline_exceeded()
-            initial = execute_graphql(api, bounded_query, bounded_variables)
+            try:
+                initial = execute_graphql(api, bounded_query, bounded_variables)
+            except GraphQLResponseTooLarge:
+                if plan is None or applied_page_size <= 1:
+                    raise
+                # Re-read the same position with a single connection edge. Never
+                # advance the cursor until a complete page has been received.
+                applied_max_items = applied_page_size = 1
+                bounded_query, bounded_variables, plan = _analyze_and_bound_document(query, variables, 1)
+                raise_if_tool_deadline_exceeded()
+                initial = execute_graphql(api, bounded_query, bounded_variables)
             if not isinstance(initial, Mapping):
                 raise TypeError("W&B returned a non-mapping GraphQL response")
             result = copy.deepcopy(dict(initial))
@@ -1084,10 +1095,11 @@ def query_paginated_wandb_gql(
                 except ToolDeadlineExceeded:
                     raise
                 except GraphQLResponseTooLarge as exc:
+                    if aggregated:
+                        # Return the last complete page and its actual continuation.
+                        break
                     record_exception_diagnostics(exc)
-                    return _response_too_large(
-                        "The W&B GraphQL response exceeded the safety limit; request fewer items or fields"
-                    )
+                    return _response_too_large("Request fewer projected fields or one edge.", pageable=True)
                 except Exception as exc:
                     result = _append_partial_errors(
                         result, [_upstream_exception_error(exc)], errors_are_data="errors" in data_error_keys
@@ -1192,7 +1204,8 @@ def query_paginated_wandb_gql(
             record_exception_diagnostics(exc)
             ctx.mark_error("response_too_large")
             return _response_too_large(
-                "The W&B GraphQL response exceeded the safety limit; request fewer items or fields"
+                "The W&B GraphQL response exceeded the safety limit; request fewer items or fields",
+                pageable=plan is not None,
             )
         except Exception as exc:
             ctx.mark_error("query_failed")

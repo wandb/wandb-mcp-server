@@ -889,3 +889,37 @@ def test_validate_order_field_rejects_unresolvable_sort_fields(order):
     with pytest.raises(query_module.WandBQueryValidationError) as excinfo:
         query_module._validate_order_field(order)
     assert "summary_metrics.<key>" in str(excinfo.value)
+
+
+def test_budget_limited_cursor_consumes_exactly_the_returned_runs(monkeypatch):
+    run_ids = [f"run-{i}" for i in range(18)]
+
+    def handler(query, variables):
+        assert query == PROJECTED_RUNS_QUERY
+        start = int(variables["after"] or 0)
+        end = min(start + variables["first"], len(run_ids))
+        edges = [
+            {"cursor": str(i + 1), "node": _run_node(run_ids[i], summary={"loss": "x" * 800})}
+            for i in range(start, end)
+        ]
+        return {
+            "project": {
+                "runCount": len(run_ids),
+                "runs": {"edges": edges, "pageInfo": {"hasNextPage": end < len(run_ids), "endCursor": str(end)}},
+            }
+        }
+
+    _install_api(monkeypatch, SelectiveApi(handler))
+    monkeypatch.setattr(query_module, "MAX_RESPONSE_TOKENS", 1000)
+    cursor = None
+    collected = []
+    for _ in run_ids:
+        page = query_module.query_wandb("e", "p", "runs", limit=16, summary_keys=["loss"], cursor=cursor)
+        assert query_module._estimate_tokens(page) <= 1000
+        collected.extend(item["id"] for item in page["items"])
+        assert all("loss" in item["summary"] for item in page["items"])
+        if not page["has_more"]:
+            break
+        assert page["next_cursor"] and page["next_cursor"] != cursor
+        cursor = page["next_cursor"]
+    assert collected == run_ids

@@ -297,6 +297,14 @@ class TestGetRunHistory:
             "error": "response_too_large",
             "message": "The bounded W&B history response was too large; request fewer keys or samples.",
             "run_id": "run1",
+            "retry_arguments": {
+                "entity_name": "e",
+                "project_name": "p",
+                "run_id": "run1",
+                "keys": ["loss"],
+                "samples": 16,
+                "stream": "default",
+            },
             "retryable": False,
         }
 
@@ -2262,3 +2270,25 @@ class TestCustomAxisHistory:
         assert run.history.call_args.kwargs["stream"] == "system"
         assert run.history.call_args.kwargs["x_axis"] == "_timestamp"
         assert "keys" not in run.history.call_args.kwargs
+
+
+@pytest.mark.parametrize("profile", ["shared", "dedicated"])
+def test_recommended_history_window_fits_each_managed_profile(monkeypatch, profile):
+    from wandb_mcp_server.runtime_contract import load_runtime_contract
+
+    limits = load_runtime_contract()["workload_profiles"][profile]["limits"]
+    for name in ("MCP_MAX_HISTORY_RANGE_STEPS", "MCP_MAX_HISTORY_SAMPLES", "MCP_MAX_HISTORY_KEYS"):
+        monkeypatch.setattr(run_history_module, name, limits[name])
+    result = run_history_module.history_retry_arguments(
+        "entity",
+        "project",
+        "run",
+        ["loss", "accuracy"],
+        limits["MCP_MAX_HISTORY_SAMPLES"] + 1,
+        100,
+        100 + limits["MCP_MAX_HISTORY_RANGE_STEPS"] * 3,
+        "default",
+    )
+    assert 1 <= result["samples"] <= limits["MCP_MAX_HISTORY_SAMPLES"]
+    assert result["min_step"] == 100 and result["keys"] == ["loss"]
+    assert 1 <= result["max_step"] - result["min_step"] + 1 <= limits["MCP_MAX_HISTORY_RANGE_STEPS"]

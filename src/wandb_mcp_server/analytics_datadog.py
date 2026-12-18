@@ -18,6 +18,7 @@ PII leakage into ops logs.
 """
 
 import os
+import re
 import threading
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
@@ -284,14 +285,20 @@ def _resolve_dd_api_key() -> str:
     from_env = os.environ.get("DD_API_KEY", "")
     if from_env:
         return from_env
+    name = os.environ.get("MCP_DATADOG_SECRET_ID")
+    version = os.environ.get("MCP_DATADOG_SECRET_VERSION")
+    if os.environ.get("K_SERVICE") and (
+        not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", name or "") or not re.fullmatch(r"[1-9][0-9]{0,19}", version or "")
+    ):
+        return ""
     try:
         from wandb_mcp_server.secrets_resolver import get_secrets_resolver_from_env
 
         resolver = get_secrets_resolver_from_env()
         if resolver is not None:
             key_bytes = resolver.fetch_secret(
-                os.environ.get("MCP_DATADOG_SECRET_ID", _DD_SECRET_NAME),
-                version=os.environ.get("MCP_DATADOG_SECRET_VERSION", "latest"),
+                name or _DD_SECRET_NAME,
+                version=version or "latest",
             )
             if key_bytes:
                 return key_bytes.decode("utf-8").strip()

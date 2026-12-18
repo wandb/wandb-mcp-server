@@ -292,6 +292,71 @@ def _history_text_bytes(name: str, value: object, *, field: str | None = None) -
     return encoded_length
 
 
+def history_retry_arguments(
+    entity_name: str,
+    project_name: str,
+    run_id: str,
+    keys: Any,
+    samples: Any,
+    min_step: Any,
+    max_step: Any,
+    stream: str,
+    x_axis: str = "_step",
+    target_x: float | None = None,
+    tolerance: float | None = None,
+) -> dict[str, Any]:
+    """Build one schema-valid small read, keeping the original scope and first usable metric."""
+    valid_keys = (
+        [
+            key
+            for key in keys
+            if isinstance(key, str)
+            and key.strip()
+            and len(key.encode("utf-8", errors="replace")) <= _MAX_HISTORY_IDENTIFIER_BYTES
+        ]
+        if isinstance(keys, list)
+        else []
+    )
+    args = {
+        "entity_name": entity_name,
+        "project_name": project_name,
+        "run_id": run_id,
+        "keys": valid_keys[:1] or ["_step"],
+        "samples": min(16, MCP_MAX_HISTORY_SAMPLES, max(1, samples)) if type(samples) is int else 1,
+        "stream": "system" if stream == "system" else "default",
+    }
+    if args["stream"] == "default":
+        if isinstance(target_x, (int, float)) and not isinstance(target_x, bool) and math.isfinite(target_x):
+            args.update(target_x=target_x, x_axis=x_axis)
+            if (
+                isinstance(tolerance, (int, float))
+                and not isinstance(tolerance, bool)
+                and math.isfinite(tolerance)
+                and tolerance >= 0
+            ):
+                args["tolerance"] = tolerance
+        elif type(min_step) is int or type(max_step) is int:
+            span = min(args["samples"], MCP_MAX_HISTORY_RANGE_STEPS)
+            end = min(MAX_SAFE_HISTORY_STEP, max(0, max_step)) if type(max_step) is int else MAX_SAFE_HISTORY_STEP
+            start = min(MAX_SAFE_HISTORY_STEP, max(0, min_step)) if type(min_step) is int else max(0, end - span + 1)
+            args.update(min_step=start, max_step=max(start, min(end, start + span - 1)))
+    return args
+
+
+def history_validation_retry(
+    field: str | None, samples: int, min_step: int | None, max_step: int | None, stream: str
+) -> dict[str, Any]:
+    """Field overrides only: validation errors never echo private identifiers or metric names."""
+    if field not in {"keys", "samples", "min_step", "max_step", "stream", "target_x", "tolerance"}:
+        return {}
+    bounded = history_retry_arguments("", "", "", [], samples, min_step, max_step, stream)
+    overrides = {key: bounded.get(key) for key in ("samples", "stream", "min_step", "max_step")}
+    overrides.update(target_x=None, tolerance=None)
+    if field == "keys":
+        overrides["keys"] = ["_timestamp" if stream == "system" else "_step"]
+    return {"retry_overrides": overrides}
+
+
 def get_run_history(
     entity_name: str,
     project_name: str,
@@ -437,6 +502,19 @@ def get_run_history(
                     "error": "response_too_large",
                     "message": "The bounded W&B history response was too large; request fewer keys or samples.",
                     "run_id": run_id,
+                    "retry_arguments": history_retry_arguments(
+                        entity_name,
+                        project_name,
+                        run_id,
+                        keys,
+                        samples,
+                        min_step,
+                        max_step,
+                        stream,
+                        x_axis,
+                        target_x,
+                        tolerance,
+                    ),
                     "retryable": False,
                 }
             )
@@ -553,6 +631,19 @@ def get_run_history(
                     "error": "response_too_large",
                     "message": "The bounded W&B history response was too large; request fewer keys or samples.",
                     "run_id": run_id,
+                    "retry_arguments": history_retry_arguments(
+                        entity_name,
+                        project_name,
+                        run_id,
+                        keys,
+                        samples,
+                        min_step,
+                        max_step,
+                        stream,
+                        x_axis,
+                        target_x,
+                        tolerance,
+                    ),
                     "retryable": False,
                 }
             )
